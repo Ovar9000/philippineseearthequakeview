@@ -9,6 +9,7 @@
 -->
 <script lang="ts">
 	import {
+		BIG_MAG,
 		DEPTH_BANDS,
 		DEPTH_MAX_KM,
 		MAG_CLASSES,
@@ -82,7 +83,12 @@
 	<ol class="classes" aria-label="Magnitude colours and counts">
 		{#each MAG_CLASSES as c, i (c.label)}
 			<li class:off={i < MAG_CLASSES.length - 1 && MAG_CLASSES[i + 1].min <= magMin}>
-				<span class="swatch" style:background={c.hex} aria-hidden="true"></span>
+				<span
+					class="swatch"
+					class:ringed={c.min >= BIG_MAG}
+					style:background={c.hex}
+					aria-hidden="true"
+				></span>
 				<span class="range">{c.label}</span>
 				<span class="count">{fmt(magCounts[i])}</span>
 			</li>
@@ -234,6 +240,11 @@
 		inline-size: 0.5rem;
 		block-size: 0.5rem;
 		border-radius: 50%;
+	}
+	/* Matches the light ring the map draws around the strongest quakes. */
+	.swatch.ringed {
+		outline: 1px solid rgb(236 235 230 / 0.7);
+		outline-offset: 1px;
 	}
 	.classes .range {
 		font-size: 0.74rem;

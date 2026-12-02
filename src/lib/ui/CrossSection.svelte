@@ -4,7 +4,7 @@
 	Plain SVG: a few hundred to a few thousand circles is well within what SVG handles.
 -->
 <script lang="ts">
-	import { DEPTH_BANDS, magClass, magRadius } from '#lib/quakes/region.js';
+	import { BIG_MAG, DEPTH_BANDS, magClass, magRadius } from '#lib/quakes/region.js';
 	import { formatPht } from '#lib/quakes/format.js';
 	import { sectionLengthKm, type Section, type SectionPoint } from '#lib/quakes/section.js';
 
@@ -109,6 +109,14 @@
 			ctx.fill();
 			ctx.globalAlpha = 1;
 			ctx.stroke();
+			if (p.quake.mag >= BIG_MAG) {
+				// Light ring for the strongest quakes, as on the map.
+				ctx.beginPath();
+				ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag) + 1.5, 0, Math.PI * 2);
+				ctx.strokeStyle = 'rgb(236 235 230 / 0.7)';
+				ctx.stroke();
+				ctx.strokeStyle = '#0e0f12';
+			}
 		}
 	});
 

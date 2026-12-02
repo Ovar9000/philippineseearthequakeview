@@ -53,6 +53,15 @@
 	let days = $state<TimeWindow>(30);
 	// The underground view is the point of the atlas, so it's where you land.
 	let view = $state<MapView>('depth');
+	/** Drone shot: the camera circles the islands until the user takes over. */
+	let orbiting = $state(false);
+	/** Dive: the camera drops level with the ground to look sideways into it. */
+	let diving = $state(false);
+
+	function toggleDive() {
+		diving = !diving;
+		if (diving) view = 'depth';
+	}
 	/** Smallest magnitude shown; MAG_SLIDER.min means "all sizes". */
 	let magMin = $state<number>(MAG_SLIDER.min);
 	/** Depth range shown, km; DEPTH_MAX_KM at the top includes anything deeper. */
@@ -297,6 +306,8 @@
 		{showFaults}
 		time={{ origin: domain[0], range: timeRange }}
 		play={playhead !== null ? { t: playhead, trail } : null}
+		bind:orbiting
+		{diving}
 		onselect={(id) => (selectedId = id)}
 		ondraw={finishDrawing}
 	/>
@@ -338,7 +349,13 @@
 			<legend class="visually-hidden">View</legend>
 			{#each VIEWS as v (v.value)}
 				<label>
-					<input type="radio" name="view" value={v.value} bind:group={view} />
+					<input
+						type="radio"
+						name="view"
+						value={v.value}
+						bind:group={view}
+						onchange={() => (diving = false)}
+					/>
 					<svg class="view-icon" viewBox="0 0 40 28" aria-hidden="true">
 						{#if v.value === 'depth'}
 							<!-- A tilted ground plane with quakes hanging below it -->
@@ -361,7 +378,35 @@
 			{/each}
 		</fieldset>
 
-		{#if view === 'depth'}
+		<div class="camera" role="group" aria-label="Camera moves">
+			<button
+				type="button"
+				class="chip"
+				aria-pressed={orbiting}
+				onclick={() => (orbiting = !orbiting)}
+			>
+				<svg viewBox="0 0 20 20" aria-hidden="true">
+					<ellipse cx="10" cy="11" rx="7.5" ry="3.5" />
+					<path d="M15.5 6.2 L17.6 8.3 L14.8 9" />
+					<circle cx="10" cy="7" r="1.6" />
+				</svg>
+				{orbiting ? 'Stop orbit' : 'Orbit'}
+			</button>
+			<button type="button" class="chip" aria-pressed={diving} onclick={toggleDive}>
+				<svg viewBox="0 0 20 20" aria-hidden="true">
+					<path d="M2 7 H18" />
+					<path d="M10 3 V15 M6.5 11.5 L10 15 L13.5 11.5" />
+				</svg>
+				{diving ? 'Back up' : 'Dive below the surface'}
+			</button>
+		</div>
+
+		{#if diving}
+			<p class="hint">
+				Level with the ground and looking through it: each dot hangs at its true depth (drawn 2×
+				deeper). Right-drag, or drag with two fingers, to turn.
+			</p>
+		{:else if view === 'depth'}
 			<p class="hint">
 				Depth is drawn 2× deeper than true scale. Right-drag, or drag with two fingers, to look
 				around.
@@ -878,6 +923,25 @@
 
 	.sections {
 		gap: 0;
+	}
+	.camera {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+	.camera .chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.camera svg {
+		inline-size: 1.05rem;
+		block-size: 1.05rem;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.4;
+		stroke-linecap: round;
+		stroke-linejoin: round;
 	}
 	.section-buttons {
 		display: flex;

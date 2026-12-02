@@ -82,20 +82,24 @@ export interface MagClass {
 }
 
 /**
- * Magnitude is shown by colour, in five classes: violet → magenta → pink → salmon →
- * pale yellow, with lightness rising toward the big quakes, so on the dark graphite map
- * the strongest shaking is the brightest. Each step is ~10× more ground motion than the
- * one before. Generated in OKLCH; checked with the dataviz ordinal validator (monotone
- * lightness, visible steps) against the sea (#0e0f12, dimmest step 3.83:1), the coastal
- * shelf (#25282d, 2.95:1) and the highest land tint (#3a3835, 2.33:1).
+ * Magnitude is shown by colour, in five classes: pale yellow → salmon → pink → magenta
+ * → violet, the colour deepening as the quakes grow. Each step is ~10× more ground motion
+ * than the one before. Generated in OKLCH; checked with the dataviz ordinal validator
+ * (monotone lightness, visible steps) against the sea (#0e0f12, darkest step 3.83:1),
+ * the coastal shelf (#25282d, 2.95:1) and the highest land tint (#3a3835, 2.33:1).
+ * The darkest classes are the rarest and most important, so the map also rings every
+ * M6+ in light ink (see BIG_MAG) to keep them from sinking into the land.
  */
 export const MAG_CLASSES: MagClass[] = [
-	{ label: 'Under 3', min: -Infinity, hex: '#8557c8', rgb: [133, 87, 200] },
-	{ label: '3–4', min: 3, hex: '#ce50c7', rgb: [206, 80, 199] },
+	{ label: 'Under 3', min: -Infinity, hex: '#feeba6', rgb: [254, 235, 166] },
+	{ label: '3–4', min: 3, hex: '#ffa8a0', rgb: [255, 168, 160] },
 	{ label: '4–5', min: 4, hex: '#fc69ab', rgb: [252, 105, 171] },
-	{ label: '5–6', min: 5, hex: '#ffa8a0', rgb: [255, 168, 160] },
-	{ label: '6+', min: 6, hex: '#feeba6', rgb: [254, 235, 166] }
+	{ label: '5–6', min: 5, hex: '#ce50c7', rgb: [206, 80, 199] },
+	{ label: '6+', min: 6, hex: '#8557c8', rgb: [133, 87, 200] }
 ];
+
+/** Quakes this strong or stronger get a light ring on the map and in the legend. */
+export const BIG_MAG = 6;
 
 /** The magnitude filter's scale. At its minimum the filter is off (shows everything). */
 export const MAG_SLIDER = { min: 1, max: 7, step: 0.1 } as const;

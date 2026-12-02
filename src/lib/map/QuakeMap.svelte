@@ -20,6 +20,7 @@
 	import type { MapboxOverlay } from '@deck.gl/mapbox';
 	import type { Layer, PickingInfo } from '@deck.gl/core';
 	import {
+		BIG_MAG,
 		densityScale,
 		magClass,
 		magRadius,
@@ -61,6 +62,16 @@
 		 * age, and ring each new arrival. Null when not playing.
 		 */
 		play?: { t: number; trail: number } | null;
+		/**
+		 * Drone shot: the camera circles slowly around the islands. Any drag, pinch, wheel
+		 * or key on the map hands control back and sets this to false.
+		 */
+		orbiting?: boolean;
+		/**
+		 * Dive: the camera drops to just above the ground and looks sideways into it, with
+		 * the surface turned see-through, so the quakes hang below like a wall of points.
+		 */
+		diving?: boolean;
 		onselect: (id: string | null) => void;
 		ondraw?: (a: LonLat, b: LonLat) => void;
 	}
@@ -77,6 +88,8 @@
 		exaggeration = 2,
 		time,
 		play = null,
+		orbiting = $bindable(false),
+		diving = false,
 		onselect,
 		ondraw
 	}: Props = $props();
@@ -118,6 +131,8 @@
 	// so the strongest shaking is never buried. Keeping this array stable means deck.gl
 	// doesn't re-upload the points to the GPU on every pointer move.
 	const sorted = $derived([...quakes].sort((a, b) => a.mag - b.mag));
+	/** The strongest quakes, which get a light ring (their colour is the darkest). */
+	const big = $derived(sorted.filter((q) => q.mag >= BIG_MAG));
 	/** Look up quakes by id, for the highlight layer. */
 	const byId = $derived(new Map(quakes.map((q) => [q.id, q])));
 	/** In time order, to find the quakes that just "arrived" during playback by binary search. */
@@ -143,6 +158,14 @@
 	}
 
 	const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+	/** Until this time (performance.now), a planned camera move runs and the orbit waits. */
+	let cameraBusyUntil = 0;
+	/** Run a camera move's duration through the orbit's pause, and return it. */
+	function cameraMove(ms: number): number {
+		const duration = reducedMotion() ? 0 : ms;
+		cameraBusyUntil = performance.now() + duration;
+		return duration;
+	}
 
 	/**
 	 * Camera for each view: flat for the surface; for the underground, tilted and looking
@@ -153,6 +176,20 @@
 		map: { pitch: 0, bearing: 0 },
 		depth: { pitch: 60, bearing: 0 }
 	} as const;
+	/**
+	 * The dive: nearly level with the ground (MapLibre's limit is 85°), so the camera looks
+	 * across the surface and the quakes below it read as a side view of the sinking plate.
+	 * Looking north from just south of Mindanao, the westward-sinking plate is seen side
+	 * on. The camera can't truly go below ground: MapLibre stops drawing the map there.
+	 */
+	const DIVE = { pitch: 78, bearing: 0 } as const;
+	const DIVE_CENTER: [number, number] = [124, 9];
+	/** Dive zoom on a desktop-width map (about 1000 px clear of the panels). */
+	const DIVE_ZOOM = 5.75;
+	/** Orbit speed: one full turn every 80 seconds, slow enough to read the map as it turns. */
+	const ORBIT_DEG_PER_MS = 360 / 80_000;
+	/** Orbiting the flat map, tilt it at least this much so the turn shows depth. */
+	const ORBIT_MIN_PITCH = 45;
 
 	/**
 	 * What the camera frames. Tilted, things underground appear lower on screen, like
@@ -162,7 +199,7 @@
 	function frameBounds(
 		base: [[number, number], [number, number]]
 	): [[number, number], [number, number]] {
-		if (view !== 'depth') return base;
+		if (view !== 'depth' || diving) return base;
 		const [[w, s], [e, n]] = base;
 		return [
 			[w, s - (n - s) * 0.6],
@@ -213,7 +250,7 @@
 				bounds: frameBounds(PH_FIT),
 				fitBoundsOptions: { padding: framePadding(), ...CAMERA[view] },
 				maxBounds: MAX_BOUNDS,
-				maxPitch: 75,
+				maxPitch: 85,
 				attributionControl: false,
 				// 'linear': a sideways drag turns the map the same way anywhere on screen.
 				// The default 'circular' turns it like a wheel around the centre, which
@@ -302,9 +339,23 @@
 	// tilted underground, flat on the surface; the whole section if there is one,
 	// otherwise the whole archipelago.
 	$effect(() => {
-		const camera = CAMERA[view];
+		const camera = diving ? DIVE : CAMERA[view];
 		const s = section;
 		if (!ready || !map) return;
+		if (diving && !s) {
+			// Zoom out on narrower screens, one level per halving of the clear width.
+			const pad = framePadding();
+			const clear = Math.max(innerWidth - pad.left - pad.right, 200);
+			map.easeTo({
+				...camera,
+				center: DIVE_CENTER,
+				zoom: Math.max(4, DIVE_ZOOM + Math.log2(clear / 1000)),
+				// Shift the centre clear of the panels (padding would stick to the camera).
+				offset: [(pad.left - pad.right) / 2, (pad.top - pad.bottom) / 2],
+				duration: cameraMove(2200)
+			});
+			return;
+		}
 		const bounds: [[number, number], [number, number]] = s
 			? [
 					[Math.min(s.a[0], s.b[0]) - 1, Math.min(s.a[1], s.b[1]) - 1.5],
@@ -314,8 +365,44 @@
 		map.fitBounds(frameBounds(bounds), {
 			...camera,
 			padding: framePadding(),
-			duration: reducedMotion() ? 0 : 1100
+			duration: cameraMove(1100)
 		});
+	});
+
+	// Diving: fade the ground to a dim glass sheet so the eye goes through it.
+	$effect(() => {
+		const under = diving;
+		if (!ready || !map) return;
+		map.setPaintProperty('relief', 'color-relief-opacity', under ? 0.4 : 1);
+		map.setPaintProperty('hillshade', 'hillshade-exaggeration', under ? 0.15 : 0.45);
+	});
+
+	// Orbit: turn the camera a little every frame. Frames are skipped while a planned camera
+	// move (reframing, a dive) is still running, so the two never fight.
+	$effect(() => {
+		if (!ready || !map || !orbiting) return;
+		const m = map;
+		if (m.getPitch() < ORBIT_MIN_PITCH)
+			m.easeTo({ pitch: ORBIT_MIN_PITCH, duration: cameraMove(900) });
+		let frame = 0;
+		let last = performance.now();
+		const step = (now: number) => {
+			// Clamp the step so a background tab doesn't jump the camera when it comes back.
+			const dt = Math.min(now - last, 50);
+			last = now;
+			if (now >= cameraBusyUntil) m.setBearing(m.getBearing() + dt * ORBIT_DEG_PER_MS);
+			frame = requestAnimationFrame(step);
+		};
+		frame = requestAnimationFrame(step);
+		// Any hands-on input stops the drone shot.
+		const stop = () => (orbiting = false);
+		const el = m.getCanvasContainer();
+		const events = ['pointerdown', 'wheel', 'keydown'] as const;
+		for (const e of events) el.addEventListener(e, stop, { passive: true });
+		return () => {
+			cancelAnimationFrame(frame);
+			for (const e of events) el.removeEventListener(e, stop);
+		};
 	});
 
 	/** A horizontal rectangle around the quake box at a given depth. */
@@ -333,6 +420,8 @@
 	function buildLayers(): Layer[] {
 		// Read every reactive input up front so the effect above tracks them.
 		const data = sorted;
+		const strong = big;
+		const under = diving;
 		const tilted = view === 'depth';
 		const exag = exaggeration;
 		const selected = selectedId;
@@ -381,10 +470,10 @@
 					id: 'depth-planes',
 					data: DEPTH_PLANES.map((d) => plane(zOf(d))),
 					getPath: (p) => p,
-					getColor: [...GRID, 70],
+					getColor: [...GRID, under ? 120 : 70],
 					getWidth: 1,
 					widthUnits: 'pixels',
-					updateTriggers: { getPath: exag }
+					updateTriggers: { getPath: exag, getColor: under }
 				}),
 				new PathLayer<[number, number, number][]>({
 					id: 'depth-posts',
@@ -579,6 +668,32 @@
 			})
 		);
 
+		// A light ring around each M6+: the strongest quakes are the darkest colour, and the ring
+		// keeps them from sinking into the land. Few enough that it costs nothing.
+		layers.push(
+			new ScatterplotLayer<Quake>({
+				id: 'big-rings',
+				data: strong,
+				billboard: tilted,
+				filled: false,
+				stroked: true,
+				...timeProps,
+				radiusUnits: 'pixels',
+				lineWidthUnits: 'pixels',
+				radiusScale: sizeScale,
+				getPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
+				getRadius: (q) => magRadius(q.mag) + 1.6 / sizeScale,
+				getLineColor: (q) => [...INK, inside && !inside.has(q.id) ? 40 : 190],
+				getLineWidth: 1,
+				updateTriggers: {
+					getPosition: [tilted, exag],
+					getRadius: sizeScale,
+					getLineColor: inside,
+					getFilterValue: origin
+				}
+			})
+		);
+
 		if (playing && !reducedMotion()) {
 			// Arrivals: each quake the playhead has just passed gets a ring that expands and
 			// fades, so new activity catches the eye. Found by binary search in the
@@ -702,7 +817,7 @@
 		// In the underground view the dot hangs far below its surface point, so zooming in
 		// would push it off-screen. Only pan there; zoom in on the flat map.
 		const zoom = view === 'depth' ? map.getZoom() : Math.max(map.getZoom(), 6.5);
-		map.easeTo({ center: [q.lon, q.lat], zoom, duration: reducedMotion() ? 0 : 800 });
+		map.easeTo({ center: [q.lon, q.lat], zoom, duration: cameraMove(800) });
 	}
 </script>
 

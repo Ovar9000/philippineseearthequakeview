@@ -7,7 +7,7 @@
 
 	/*
 	 * Graphite palette, matching the basemap (src/lib/map/style.ts). The interface is
-	 * neutral so the magnitude colours (violet → pale yellow) are the only colour on screen.
+	 * neutral so the magnitude colours (pale yellow → violet) are the only colour on screen.
 	 */
 	--abyss: #0e0f12; /* deep sea: page and map background */
 	--panel: rgb(19 20 23 / 0.9);
