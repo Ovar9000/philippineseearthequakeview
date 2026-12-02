@@ -10,6 +10,9 @@
  *
  * The full database is ~10 MB for the whole world; the Philippine part is ~60 KB,
  * small enough to ship as a static file and draw on the map in one request.
+ *
+ * Also adds the coastline from Natural Earth (1:50m, public domain), which deck.gl draws
+ * overhead when the camera dives below the surface and the basemap fades out.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,6 +24,9 @@ const OUT_DIR = join(ROOT, 'static', 'geology');
 const OUT = join(OUT_DIR, 'faults.json');
 const URL =
 	'https://raw.githubusercontent.com/GEMScienceTools/gem-global-active-faults/master/geojson/gem_active_faults_harmonized.geojson';
+const COAST_CACHE = join(ROOT, 'data', 'cache', 'ne_50m_coastline.geojson');
+const COAST_URL =
+	'https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_coastline.geojson';
 
 /** A little wider than the map's focus box, so lines run off the edge instead of stopping short. */
 const BOX = { minLon: 113, maxLon: 131, minLat: 2, maxLat: 24 };
@@ -54,6 +60,16 @@ if (process.argv.includes('--refresh') || !existsSync(CACHE)) {
 	console.log('done');
 }
 const gem = JSON.parse(readFileSync(CACHE, 'utf8')) as { features: GemFeature[] };
+if (process.argv.includes('--refresh') || !existsSync(COAST_CACHE)) {
+	process.stdout.write('Downloading Natural Earth coastline… ');
+	const res = await fetch(COAST_URL);
+	if (!res.ok) throw new Error(`Natural Earth download failed: ${res.status}`);
+	writeFileSync(COAST_CACHE, await res.text());
+	console.log('done');
+}
+const ne = JSON.parse(readFileSync(COAST_CACHE, 'utf8')) as {
+	features: { geometry: { type: string; coordinates: [number, number][] } | null }[];
+};
 
 const inBox = ([lon, lat]: [number, number]) =>
 	lon >= BOX.minLon && lon <= BOX.maxLon && lat >= BOX.minLat && lat <= BOX.maxLat;
@@ -71,6 +87,23 @@ for (const f of gem.features) {
 		path: f.geometry.coordinates.map(([lon, lat]) => [round(lon), round(lat)])
 	};
 	(slip === 'Subduction_Thrust' ? trenches : faults).push(line);
+}
+
+// Coastline: keep each run of points inside the box (a line leaving and re-entering
+// becomes two lines). ~1 km precision is plenty at country scale.
+const coast: [number, number][][] = [];
+const coarse = (n: number) => Math.round(n * 100) / 100;
+for (const f of ne.features) {
+	if (f.geometry?.type !== 'LineString') continue;
+	let run: [number, number][] = [];
+	for (const p of f.geometry.coordinates) {
+		if (inBox(p)) run.push([coarse(p[0]), coarse(p[1])]);
+		else {
+			if (run.length > 1) coast.push(run);
+			run = [];
+		}
+	}
+	if (run.length > 1) coast.push(run);
 }
 
 function distanceKm([lon1, lat1]: [number, number], [lon2, lat2]: [number, number]) {
@@ -99,13 +132,15 @@ for (const t of TRENCHES) {
 }
 
 const out: FaultFile = {
-	source: 'GEM Global Active Faults Database (CC BY-SA 4.0)',
+	source:
+		'GEM Global Active Faults Database (CC BY-SA 4.0); coastline: Natural Earth (public domain)',
 	faults,
 	trenches,
-	labels
+	labels,
+	coast
 };
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(OUT, JSON.stringify(out));
 console.log(
-	`Wrote ${OUT}: ${faults.length} faults, ${trenches.length} trench segments, ${(Bun.file(OUT).size / 1024).toFixed(0)} KB`
+	`Wrote ${OUT}: ${faults.length} faults, ${trenches.length} trench segments, ${coast.length} coast lines, ${(Bun.file(OUT).size / 1024).toFixed(0)} KB`
 );

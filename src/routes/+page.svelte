@@ -403,8 +403,8 @@
 
 		{#if diving}
 			<p class="hint">
-				Level with the ground and looking through it: each dot hangs at its true depth (drawn 2×
-				deeper). Right-drag, or drag with two fingers, to turn.
+				You're about 350 km below the islands, looking north. The coastline and faults are overhead;
+				depth is drawn 2× deeper. Right-drag, or drag with two fingers, to look around.
 			</p>
 		{:else if view === 'depth'}
 			<p class="hint">
@@ -498,7 +498,10 @@
 				>
 					GEM Global Active Faults Database
 				</a>
-				(CC BY-SA 4.0). Not an official warning service.
+				(CC BY-SA 4.0); coastline from
+				<a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">
+					Natural Earth
+				</a>. Not an official warning service.
 			</p>
 		</footer>
 	</aside>

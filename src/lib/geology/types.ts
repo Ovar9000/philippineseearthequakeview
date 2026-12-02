@@ -18,4 +18,6 @@ export interface FaultFile {
 	faults: FaultLine[];
 	trenches: FaultLine[];
 	labels: TrenchLabel[];
+	/** Coastlines (Natural Earth 1:50m), drawn when the camera is below the surface. */
+	coast?: [number, number][][];
 }

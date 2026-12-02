@@ -177,15 +177,29 @@
 		depth: { pitch: 60, bearing: 0 }
 	} as const;
 	/**
-	 * The dive: nearly level with the ground (MapLibre's limit is 85°), so the camera looks
-	 * across the surface and the quakes below it read as a side view of the sinking plate.
-	 * Looking north from just south of Mindanao, the westward-sinking plate is seen side
-	 * on. The camera can't truly go below ground: MapLibre stops drawing the map there.
+	 * The dive: the camera sinks below the surface, among the quakes, looking north from
+	 * under Mindanao so the westward-sinking plate is seen side on.
+	 *
+	 * MapLibre keeps its own camera at or above sea level, so only deck.gl's camera goes
+	 * down: it is lowered by DIVE_DEPTH_M (deck.gl's viewState `position`) while the
+	 * basemap fades out, and deck.gl draws the coastline, faults and trenches overhead
+	 * as the "ceiling". MapLibre's camera still takes the drags, pinches and orbit, and
+	 * deck.gl follows it, just lower down.
 	 */
 	const DIVE = { pitch: 78, bearing: 0 } as const;
+	/** How far the camera sinks, in deck.gl metres (depth is drawn 2×, so ~350 km true). */
+	const DIVE_DEPTH_M = 700_000;
+	/**
+	 * Extra upward tilt for deck.gl's camera once fully down (degrees past MapLibre's pitch),
+	 * so the coastline overhead comes into view. MapLibre stops at 85°; with the basemap
+	 * hidden, deck.gl's camera can look up past the horizon.
+	 */
+	const DIVE_LOOK_UP = 14;
+	/** How long the descent (and the climb back) takes. */
+	const DIVE_MS = 2200;
 	const DIVE_CENTER: [number, number] = [124, 9];
 	/** Dive zoom on a desktop-width map (about 1000 px clear of the panels). */
-	const DIVE_ZOOM = 5.75;
+	const DIVE_ZOOM = 5.35;
 	/** Orbit speed: one full turn every 80 seconds, slow enough to read the map as it turns. */
 	const ORBIT_DEG_PER_MS = 360 / 80_000;
 	/** Orbiting the flat map, tilt it at least this much so the turn shows depth. */
@@ -275,6 +289,9 @@
 				getTooltip: tooltip
 			});
 			map.addControl(overlay);
+			// During a dive deck.gl's camera sits below MapLibre's. Registered after the
+			// overlay's own 'render' handler, which copies MapLibre's camera, so it wins.
+			map.on('render', syncDeckCamera);
 			map.on('click', onMapClick);
 			map.on('mousemove', (e: MapMouseEvent) => {
 				if (drawing && drawStart) drawCursor = [e.lngLat.lng, e.lngLat.lat];
@@ -302,6 +319,27 @@
 			map?.remove();
 		};
 	});
+
+	/** How far below MapLibre's camera deck.gl's camera is, metres; animated by the dive. */
+	let sunk = 0;
+
+	/** Copy MapLibre's camera to deck.gl, lowered by `sunk`. At 0 the overlay's own copy stands. */
+	function syncDeckCamera() {
+		if (!map || !overlay || sunk === 0) return;
+		const deck = (overlay as unknown as { _deck?: { setProps(p: object): void } })._deck;
+		const { lng, lat } = map.getCenter();
+		deck?.setProps({
+			viewState: {
+				longitude: lng,
+				latitude: lat,
+				zoom: map.getZoom(),
+				bearing: map.getBearing(),
+				pitch: map.getPitch() + DIVE_LOOK_UP * (sunk / DIVE_DEPTH_M),
+				padding: map.getPadding(),
+				position: [0, 0, -sunk]
+			}
+		});
+	}
 
 	/** Two clicks make a section: the first sets A, the second sets B. */
 	function onMapClick(e: MapMouseEvent) {
@@ -352,7 +390,7 @@
 				zoom: Math.max(4, DIVE_ZOOM + Math.log2(clear / 1000)),
 				// Shift the centre clear of the panels (padding would stick to the camera).
 				offset: [(pad.left - pad.right) / 2, (pad.top - pad.bottom) / 2],
-				duration: cameraMove(2200)
+				duration: cameraMove(DIVE_MS)
 			});
 			return;
 		}
@@ -369,12 +407,32 @@
 		});
 	});
 
-	// Diving: fade the ground to a dim glass sheet so the eye goes through it.
+	// Diving: sink deck.gl's camera (eased, alongside MapLibre's own camera move) and fade
+	// the basemap out, since it can't be drawn from below.
 	$effect(() => {
-		const under = diving;
+		const target = diving ? DIVE_DEPTH_M : 0;
 		if (!ready || !map) return;
-		map.setPaintProperty('relief', 'color-relief-opacity', under ? 0.4 : 1);
-		map.setPaintProperty('hillshade', 'hillshade-exaggeration', under ? 0.15 : 0.45);
+		const m = map;
+		m.getCanvas().style.opacity = diving ? '0' : '1';
+		const from = sunk;
+		const duration = reducedMotion() ? 0 : DIVE_MS;
+		const start = performance.now();
+		let frame = 0;
+		const step = (now: number) => {
+			const k = duration ? Math.min((now - start) / duration, 1) : 1;
+			const eased = k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
+			sunk = from + (target - from) * eased;
+			if (k < 1) {
+				syncDeckCamera();
+				frame = requestAnimationFrame(step);
+			} else {
+				// Back at the surface the overlay's own camera copy takes over on the next render.
+				syncDeckCamera();
+				m.triggerRepaint();
+			}
+		};
+		frame = requestAnimationFrame(step);
+		return () => cancelAnimationFrame(frame);
 	});
 
 	// Orbit: turn the camera a little every frame. Frames are skipped while a planned camera
@@ -507,6 +565,43 @@
 			);
 		}
 
+		if (under) {
+			// The ceiling: with the basemap gone, deck.gl draws the surface itself, as the
+			// coastline and the edge of the quake box, so you can tell where you are.
+			layers.push(
+				new PathLayer<[number, number, number][]>({
+					id: 'surface-edge',
+					data: [plane(0)],
+					getPath: (p) => p,
+					getColor: [...GRID, 150],
+					getWidth: 1,
+					widthUnits: 'pixels'
+				}),
+				new TextLayer<number>({
+					id: 'surface-label',
+					data: [0],
+					getPosition: () => [PH_BOUNDS.minLon, PH_BOUNDS.minLat, 0],
+					getText: () => 'Surface',
+					getSize: 11,
+					getColor: [...GRID, 220],
+					getTextAnchor: 'end',
+					getPixelOffset: [-8, 0],
+					fontFamily: FONT
+				})
+			);
+			if (geology?.coast)
+				layers.push(
+					new PathLayer<[number, number][]>({
+						id: 'coast',
+						data: geology.coast,
+						getPath: (p) => p,
+						getColor: [...INK, 120],
+						getWidth: 1,
+						widthUnits: 'pixels'
+					})
+				);
+		}
+
 		if (geo) {
 			layers.push(
 				new PathLayer<FaultLine>({
@@ -610,8 +705,9 @@
 			);
 		}
 
-		if (tilted) {
+		if (tilted && !under) {
 			// Faint "drop lines" tie each underground quake to its spot on the surface.
+			// Not when diving: from below, thousands of them read as a haze.
 			layers.push(
 				new LineLayer<Quake>({
 					id: 'drop-lines',
@@ -836,5 +932,14 @@
 		/* deck.gl draws into MapLibre's control container (z-index 2). Without its own
 		   stacking context, that would put the quake dots above the page's panels. */
 		isolation: isolate;
+	}
+	/* The basemap fades out as the camera dives below it, and back in on the way up. */
+	.map :global(.maplibregl-canvas) {
+		transition: opacity 1.4s ease;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.map :global(.maplibregl-canvas) {
+			transition: none;
+		}
 	}
 </style>
