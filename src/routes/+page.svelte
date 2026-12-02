@@ -1,9 +1,10 @@
 <script lang="ts">
 	import QuakeMap from '#lib/map/QuakeMap.svelte';
-	import Legend from '#lib/ui/Legend.svelte';
+	import Filters from '#lib/ui/Filters.svelte';
 	import QuakeDetail from '#lib/ui/QuakeDetail.svelte';
 	import CrossSection from '#lib/ui/CrossSection.svelte';
 	import { formatRelative } from '#lib/quakes/format.js';
+	import { DEPTH_BANDS, depthBand, MAG_CLASSES, type DepthBand } from '#lib/quakes/region.js';
 	import {
 		CUSTOM_HALF_WIDTH_KM,
 		projectOntoSection,
@@ -25,14 +26,30 @@
 		{ days: 365, label: '1 year' },
 		{ days: 'all', label: 'All' }
 	];
-	const VIEWS: { value: MapView; label: string }[] = [
-		{ value: 'map', label: 'Map' },
-		{ value: 'depth', label: 'Depth 3D' }
+	const VIEWS: { value: MapView; label: string; note: string }[] = [
+		{ value: 'depth', label: 'Underground', note: 'Each quake at its true depth' },
+		{ value: 'map', label: 'Surface', note: 'Where it shook, seen from above' }
 	];
+	/** "216 earthquakes in the last 30 days…" */
+	const WINDOW_PHRASE: Record<string, string> = {
+		1: 'in the last 24 hours',
+		7: 'in the last 7 days',
+		30: 'in the last 30 days',
+		365: 'in the past year',
+		all: 'since 1901'
+	};
 
 	let days = $state<TimeWindow>(30);
-	let view = $state<MapView>('map');
-	let minMag = $state(0);
+	// The underground view is the point of the atlas, so it's where you land.
+	let view = $state<MapView>('depth');
+	/** Index into MAG_CLASSES of the smallest magnitude class shown. */
+	let minClass = $state(0);
+	let depthOn = $state<Record<DepthBand['key'], boolean>>({
+		shallow: true,
+		intermediate: true,
+		deep: true
+	});
+	let showFaults = $state(true);
 	let selectedId = $state<string | null>(null);
 
 	// $state.raw: the array is replaced wholesale on each refresh, never mutated,
@@ -44,7 +61,28 @@
 
 	let mapRef: ReturnType<typeof QuakeMap> | undefined = $state();
 
-	const visible = $derived(quakes.filter((q) => q.mag >= minMag));
+	const minMag = $derived(MAG_CLASSES[minClass].min);
+	const visible = $derived(
+		quakes.filter((q) => q.mag >= minMag && depthOn[depthBand(q.depth).key])
+	);
+
+	// Legend counts, cross-filtered: each filter's counts respect only the other filter.
+	const magCounts = $derived.by(() => {
+		const c = MAG_CLASSES.map(() => 0);
+		for (const q of quakes) {
+			if (!depthOn[depthBand(q.depth).key]) continue;
+			let i = MAG_CLASSES.length - 1;
+			while (i > 0 && q.mag < MAG_CLASSES[i].min) i--;
+			c[i]++;
+		}
+		return c;
+	});
+	const depthCounts = $derived.by(() => {
+		const c: Record<DepthBand['key'], number> = { shallow: 0, intermediate: 0, deep: 0 };
+		for (const q of quakes) if (q.mag >= minMag) c[depthBand(q.depth).key]++;
+		return c;
+	});
+	const allDepthsOff = $derived(DEPTH_BANDS.every((b) => !depthOn[b.key]));
 	const selected = $derived(selectedId ? quakes.find((q) => q.id === selectedId) : undefined);
 	const largest = $derived(
 		visible.reduce<Quake | undefined>((a, q) => (!a || q.mag > a.mag ? q : a), undefined)
@@ -208,42 +246,79 @@
 		{section}
 		{inSection}
 		{drawing}
+		{showFaults}
 		onselect={(id) => (selectedId = id)}
 		ondraw={finishDrawing}
 	/>
 
-	<aside class="panel controls" aria-label="Earthquake filters and legend">
-		<header>
+	<aside class="panel rail" aria-label="Earthquake view and filters">
+		<header class="masthead">
 			<h1>Philippine Earthquake Atlas</h1>
-			<p class="sub">Where the ground shook, and how deep it started.</p>
-		</header>
-
-		<p class="stats" aria-live="polite">
-			{#if status === 'loading' && quakes.length === 0}
-				Loading earthquakes…
-			{:else}
-				<strong>{visible.length.toLocaleString()}</strong> earthquakes
-				{#if largest}
-					· largest
-					<button type="button" class="link" onclick={() => pick(largest)}>
-						M{largest.mag.toFixed(1)}
-					</button>
-				{/if}
-				{#if deepest}
-					· deepest
-					<button type="button" class="link" onclick={() => pick(deepest)}>
-						{deepest.depth.toFixed(0)} km
-					</button>
+			<p class="summary" aria-live="polite">
+				{#if status === 'loading' && quakes.length === 0}
+					Loading earthquakes…
+				{:else if allDepthsOff}
+					All depth classes are switched off. Switch one on below to see earthquakes.
+				{:else if visible.length === 0}
+					No earthquakes match these filters {WINDOW_PHRASE[String(days)]}. Try a longer time window
+					or a smaller magnitude.
+				{:else}
+					<strong>{visible.length.toLocaleString()}</strong>
+					{visible.length === 1 ? 'earthquake' : 'earthquakes'}
+					{WINDOW_PHRASE[String(days)]}.
+					{#if largest && deepest}
+						The strongest was
+						<button type="button" class="link" onclick={() => pick(largest)}>
+							M{largest.mag.toFixed(1)}
+						</button>; the deepest began
+						<button type="button" class="link" onclick={() => pick(deepest)}>
+							{deepest.depth.toFixed(0)} km down
+						</button>.
+					{/if}
 				{/if}
 				{#if progress}
 					<span class="updating">
-						· loading history, {progress.done} of {progress.total} decades…
+						Loading history, {progress.done} of {progress.total} decades…
 					</span>
-				{:else if status === 'loading'}
-					<span class="updating"> · updating…</span>
+				{:else if status === 'loading' && quakes.length > 0}
+					<span class="updating">Updating…</span>
 				{/if}
-			{/if}
-		</p>
+			</p>
+		</header>
+
+		<fieldset class="views">
+			<legend class="visually-hidden">View</legend>
+			{#each VIEWS as v (v.value)}
+				<label>
+					<input type="radio" name="view" value={v.value} bind:group={view} />
+					<svg class="view-icon" viewBox="0 0 40 28" aria-hidden="true">
+						{#if v.value === 'depth'}
+							<!-- A tilted ground plane with quakes hanging below it -->
+							<path class="plane" d="M4 9 L22 4 L36 9 L18 14 Z" />
+							<path class="drop" d="M13 11 V19 M22 9 V24 M28 10 V16" />
+							<circle class="quake" cx="13" cy="19" r="1.8" />
+							<circle class="quake" cx="22" cy="24" r="2.2" />
+							<circle class="quake" cx="28" cy="16" r="1.5" />
+						{:else}
+							<!-- A flat map with quakes on it -->
+							<rect class="plane" x="5" y="5" width="30" height="18" rx="2" />
+							<circle class="quake" cx="14" cy="12" r="1.8" />
+							<circle class="quake" cx="22" cy="16" r="2.2" />
+							<circle class="quake" cx="28" cy="10" r="1.5" />
+						{/if}
+					</svg>
+					<span class="view-label">{v.label}</span>
+					<span class="view-note">{v.note}</span>
+				</label>
+			{/each}
+		</fieldset>
+
+		{#if view === 'depth'}
+			<p class="hint">
+				Depth is drawn 2× deeper than true scale. Right-drag, or drag with two fingers, to look
+				around.
+			</p>
+		{/if}
 
 		<fieldset class="segmented">
 			<legend>Time window</legend>
@@ -256,40 +331,23 @@
 			</div>
 		</fieldset>
 
-		<fieldset class="segmented">
-			<legend>View</legend>
-			<div class="options">
-				{#each VIEWS as v (v.value)}
-					<label>
-						<input type="radio" name="view" value={v.value} bind:group={view} />{v.label}
-					</label>
-				{/each}
-			</div>
-		</fieldset>
-
-		<div class="field">
-			<label for="min-mag">
-				Minimum magnitude <output for="min-mag">M{minMag.toFixed(1)}+</output>
-			</label>
-			<input
-				id="min-mag"
-				type="range"
-				min="0"
-				max="6"
-				step="0.5"
-				bind:value={minMag}
-				aria-valuetext="Magnitude {minMag.toFixed(1)} and above"
-			/>
+		<div class="group">
+			<Filters {magCounts} {depthCounts} bind:minClass bind:depthOn />
 		</div>
 
-		{#if view === 'depth'}
-			<p class="hint">
-				Depth shown at 2× scale. Drag with right mouse button or two fingers to orbit.
-			</p>
-		{/if}
+		<label class="switch">
+			<input type="checkbox" role="switch" bind:checked={showFaults} />
+			<span class="track" aria-hidden="true"></span>
+			<span>
+				Active faults and trenches
+				<span class="switch-note">Where the plates meet and the crust breaks</span>
+			</span>
+		</label>
 
-		<div class="sections" role="group" aria-labelledby="sections-label">
-			<p id="sections-label" class="label">Cross-section</p>
+		<div class="group sections" role="group" aria-labelledby="sections-label">
+			<p id="sections-label" class="label">
+				Slice through the ground <span class="aside">cross-section</span>
+			</p>
 			<div class="section-buttons">
 				{#each SECTION_PRESETS as s (s.id)}
 					<button
@@ -315,11 +373,6 @@
 			{/if}
 		</div>
 
-		<details open>
-			<summary>Legend</summary>
-			<Legend quakes={visible} />
-		</details>
-
 		<footer>
 			{#if status === 'error'}
 				<p class="warn" role="status">
@@ -328,22 +381,31 @@
 				</p>
 			{:else if generated}
 				<p>
-					Updated {formatRelative(generated, now)} · refreshes every
-					{isLongWindow(days) ? '15 minutes' : 'minute'}
+					Updated {formatRelative(generated, now)}; refreshes every
+					{isLongWindow(days) ? '15 minutes' : 'minute'}.
 					{#if origin === 'emsc'}
-						· live from EMSC (no database set up)
+						Live from EMSC, as no database is set up.
 					{/if}
 				</p>
 			{/if}
 			<p>
-				Data: <a href="https://www.phivolcs.dost.gov.ph/" target="_blank" rel="noopener noreferrer">
+				Earthquakes from
+				<a href="https://www.phivolcs.dost.gov.ph/" target="_blank" rel="noopener noreferrer">
 					PHIVOLCS
 				</a>
 				and other agencies via
 				<a href="https://www.seismicportal.eu/" target="_blank" rel="noopener noreferrer">EMSC</a>,
 				and
 				<a href="https://earthquake.usgs.gov/" target="_blank" rel="noopener noreferrer">USGS</a>
-				(history since 1901). Not an official warning service.
+				for history since 1901. Faults from the
+				<a
+					href="https://github.com/GEMScienceTools/gem-global-active-faults"
+					target="_blank"
+					rel="noopener noreferrer"
+				>
+					GEM Global Active Faults Database
+				</a>
+				(CC BY-SA 4.0). Not an official warning service.
 			</p>
 		</footer>
 	</aside>
@@ -379,6 +441,9 @@
 	main {
 		position: fixed;
 		inset: 0;
+		--xsec-h: 23rem;
+		--edge: 0.75rem;
+		--rail-w: 21rem;
 	}
 
 	.panel {
@@ -386,62 +451,89 @@
 		z-index: 1;
 		background: var(--panel);
 		border: 1px solid var(--line);
-		border-radius: 14px;
-		padding: 1rem 1.1rem;
-		backdrop-filter: blur(10px);
-		box-shadow: 0 8px 30px rgb(0 0 0 / 0.35);
+		border-radius: var(--radius);
+		padding: 1.1rem 1.15rem;
+		backdrop-filter: blur(14px) saturate(1.2);
+		box-shadow: 0 18px 50px rgb(0 0 0 / 0.45);
 		overflow-y: auto;
 		overscroll-behavior: contain;
+		scrollbar-width: thin;
+		scrollbar-color: rgb(160 195 225 / 0.25) transparent;
 	}
 
-	.controls {
-		inset-block-start: max(0.75rem, env(safe-area-inset-top, 0px));
-		inset-inline-start: max(0.75rem, env(safe-area-inset-left, 0px));
-		inline-size: min(22rem, calc(100vw - 1.5rem));
-		max-block-size: calc(100dvh - 1.5rem);
+	/* The rail: one quiet column of controls, grouped by hairlines rather than boxes. */
+	.rail {
+		inset-block-start: max(var(--edge), env(safe-area-inset-top, 0px));
+		inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
+		inline-size: min(var(--rail-w), calc(100vw - 2 * var(--edge)));
+		max-block-size: calc(100dvh - 2 * var(--edge));
 		display: grid;
-		gap: 0.85rem;
+		gap: 1rem;
+	}
+	.group {
+		display: grid;
+		gap: 1rem;
+		padding-block-start: 1rem;
+		border-block-start: 1px solid var(--line);
 	}
 
 	.detail {
 		z-index: 2; /* above the other panels when they overlap on small screens */
-		inset-block-start: max(0.75rem, env(safe-area-inset-top, 0px));
-		inset-inline-end: max(0.75rem, env(safe-area-inset-right, 0px));
-		inline-size: min(20rem, calc(100vw - 1.5rem));
+		inset-block-start: max(var(--edge), env(safe-area-inset-top, 0px));
+		inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
+		inline-size: min(20rem, calc(100vw - 2 * var(--edge)));
 	}
 
 	/* Cross-section dock along the bottom. --xsec-h is reused to keep other panels clear of it. */
-	main {
-		--xsec-h: 23rem;
-		--edge: 0.75rem;
-	}
 	.xsec {
 		inset-block-end: max(var(--edge), env(safe-area-inset-bottom, 0px));
-		inset-inline-start: calc(22rem + 2 * var(--edge));
+		inset-inline-start: calc(var(--rail-w) + 2 * var(--edge));
 		inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
 		max-block-size: var(--xsec-h);
-		padding-block: 0.8rem;
+		padding-block: 0.85rem;
 	}
 	.has-section .detail {
 		max-block-size: calc(100dvh - var(--xsec-h) - 3 * var(--edge));
 	}
 
-	/* Medium screens: the chart spans the full width, the controls stop above it. */
+	/* Medium screens: the chart spans the full width, the rail stops above it. */
 	@media (max-width: 60rem) {
 		.xsec {
 			inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
 		}
-		.has-section .controls {
+		.has-section .rail {
 			max-block-size: calc(100dvh - var(--xsec-h) - 3 * var(--edge));
 		}
 	}
 
-	/* Phones: controls become a compact top sheet, details a bottom sheet. */
+	/* Phones: the rail becomes a compact top sheet, details a bottom sheet. */
 	@media (max-width: 40rem) {
-		.controls {
-			max-block-size: 55dvh;
+		.rail {
+			max-block-size: 46dvh;
 			inline-size: auto;
 			inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
+			padding: 0.9rem 0.95rem;
+			gap: 0.85rem;
+		}
+		/* A top sheet has little room: keep the controls, drop the secondary notes. */
+		h1 {
+			font-size: 1.12rem;
+		}
+		.view-note,
+		.switch-note,
+		.rail > .hint {
+			display: none;
+		}
+		.views label {
+			grid-template-columns: auto 1fr;
+			align-items: center;
+			column-gap: 0.5rem;
+			padding-block: 0.45rem;
+		}
+		.view-icon {
+			inline-size: 2rem;
+			block-size: 1.4rem;
+			margin: 0;
 		}
 		.detail {
 			inset-block-start: auto;
@@ -456,32 +548,136 @@
 		}
 	}
 
+	/* Masthead: the title set wide, like the title block of a printed chart. */
+	.masthead {
+		display: grid;
+		gap: 0.55rem;
+	}
 	h1 {
 		margin: 0;
-		font-size: 1.15rem;
-		font-weight: 650;
-		letter-spacing: -0.01em;
+		font-size: 1.32rem;
+		font-weight: 640;
+		font-stretch: 122%;
+		letter-spacing: -0.015em;
+		line-height: 1.1;
 		text-wrap: balance;
 	}
-	.sub {
-		margin: 0.2rem 0 0;
-		color: var(--ink-secondary);
-		font-size: 0.9rem;
-	}
-
-	.stats {
+	.summary {
 		margin: 0;
-		font-variant-numeric: tabular-nums;
+		color: var(--ink-secondary);
+		font-size: 0.92rem;
+		line-height: 1.5;
+		text-wrap: pretty;
+	}
+	.summary strong {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.updating {
+		display: block;
+		margin-block-start: 0.2rem;
+		color: var(--ink-muted);
+		font-size: 0.82rem;
 	}
 	.link {
 		padding: 0;
 		border: 0;
 		background: none;
-		color: var(--accent);
+		color: var(--ink);
 		font: inherit;
+		font-weight: 600;
 		text-decoration: underline;
-		text-underline-offset: 2px;
+		text-decoration-color: var(--accent);
+		text-decoration-thickness: 1.5px;
+		text-underline-offset: 3px;
 		cursor: pointer;
+	}
+	@media (hover: hover) {
+		.link:hover {
+			color: var(--accent);
+		}
+	}
+
+	.visually-hidden {
+		position: absolute;
+		inline-size: 1px;
+		block-size: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
+
+	/* View switch: two tiles with a small drawing of each view. Native radios underneath. */
+	.views {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 0.4rem;
+		margin: 0;
+		padding: 0;
+		border: 0;
+		min-inline-size: 0;
+	}
+	.views label {
+		position: relative;
+		display: grid;
+		gap: 0.1rem;
+		padding: 0.6rem 0.65rem 0.55rem;
+		border-radius: 10px;
+		background: var(--well);
+		box-shadow: inset 0 0 0 1px transparent;
+		cursor: pointer;
+		user-select: none;
+	}
+	.views label:has(input:checked) {
+		background: var(--raised);
+		box-shadow: inset 0 0 0 1px rgb(124 196 228 / 0.55);
+	}
+	.views label:has(input:focus-visible) {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+	@media (hover: hover) {
+		.views label:hover:not(:has(input:checked)) {
+			background: rgb(160 195 225 / 0.11);
+		}
+	}
+	.views input,
+	.segmented input,
+	.switch input {
+		position: absolute;
+		opacity: 0;
+		pointer-events: none;
+	}
+	.view-icon {
+		inline-size: 2.5rem;
+		block-size: 1.75rem;
+		margin-block-end: 0.25rem;
+		overflow: visible;
+	}
+	.view-icon .plane {
+		fill: rgb(160 195 225 / 0.12);
+		stroke: rgb(160 195 225 / 0.55);
+		stroke-width: 1;
+	}
+	.view-icon .drop {
+		stroke: rgb(160 195 225 / 0.4);
+		stroke-width: 1;
+		stroke-dasharray: 1.5 1.5;
+	}
+	.view-icon .quake {
+		fill: #ed8725;
+	}
+	.views label:not(:has(input:checked)) .view-icon {
+		opacity: 0.6;
+	}
+	.view-label {
+		font-weight: 600;
+		font-size: 0.92rem;
+	}
+	.view-note {
+		font-size: 0.76rem;
+		line-height: 1.3;
+		color: var(--ink-muted);
 	}
 
 	/* Segmented control built from native radio buttons:
@@ -492,11 +688,18 @@
 		border: 0;
 		min-inline-size: 0;
 	}
-	.segmented legend {
+	.segmented legend,
+	.label {
 		padding: 0;
-		margin-block-end: 0.35rem;
-		font-size: 0.8rem;
+		margin: 0 0 0.5rem;
+		font-size: 0.85rem;
+		font-weight: 600;
+		color: var(--ink);
+	}
+	.aside {
+		font-weight: 400;
 		color: var(--ink-muted);
+		margin-inline-start: 0.3rem;
 	}
 	/* The options sit in their own grid: a <legend> can't be a grid item of its fieldset. */
 	.segmented .options {
@@ -512,23 +715,18 @@
 		display: grid;
 		place-items: center;
 		min-block-size: var(--target-size);
-		padding-inline: 0.35rem;
+		padding-inline: 0.3rem;
 		white-space: nowrap;
 		border-radius: 7px;
-		font-size: 0.88rem;
+		font-size: 0.84rem;
 		color: var(--ink-secondary);
 		cursor: pointer;
 		user-select: none;
 	}
-	.segmented input {
-		position: absolute;
-		opacity: 0;
-		pointer-events: none;
-	}
 	.segmented label:has(input:checked) {
 		background: var(--raised);
 		color: var(--ink);
-		box-shadow: inset 0 0 0 1px var(--ink-muted);
+		font-weight: 600;
 	}
 	.segmented label:has(input:focus-visible) {
 		outline: 2px solid var(--accent);
@@ -540,43 +738,58 @@
 		}
 	}
 
-	.field {
+	/* On/off switch on a native checkbox (role="switch" so it's announced as one). */
+	.switch {
 		display: grid;
-		gap: 0.2rem;
+		grid-template-columns: auto 1fr;
+		align-items: start;
+		gap: 0.7rem;
+		padding-block-start: 1rem;
+		border-block-start: 1px solid var(--line);
+		font-size: 0.88rem;
+		cursor: pointer;
+		user-select: none;
 	}
-	.field label {
-		display: flex;
-		justify-content: space-between;
-		font-size: 0.8rem;
-		color: var(--ink-muted);
+	.track {
+		position: relative;
+		inline-size: 2.1rem;
+		block-size: 1.2rem;
+		margin-block-start: 0.1rem;
+		border-radius: 999px;
+		background: var(--well);
+		box-shadow: inset 0 0 0 1px var(--line);
+		transition: background 150ms ease;
 	}
-	.field output {
-		color: var(--ink);
-		font-variant-numeric: tabular-nums;
+	.track::after {
+		content: '';
+		position: absolute;
+		inset-block-start: 0.2rem;
+		inset-inline-start: 0.2rem;
+		inline-size: 0.8rem;
+		block-size: 0.8rem;
+		border-radius: 50%;
+		background: var(--ink-muted);
+		transition: translate 150ms ease;
 	}
-	input[type='range'] {
-		inline-size: 100%;
-		min-block-size: var(--target-size);
-		margin: 0;
-		accent-color: var(--accent);
+	.switch input:checked + .track {
+		background: rgb(124 196 228 / 0.35);
 	}
-	input[type='range']:focus-visible {
+	.switch input:checked + .track::after {
+		translate: 0.9rem 0;
+		background: var(--ink);
+	}
+	.switch input:focus-visible + .track {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
 	}
-
-	.updating {
+	.switch-note {
+		display: block;
+		font-size: 0.76rem;
 		color: var(--ink-muted);
 	}
 
 	.sections {
-		display: grid;
-		gap: 0.4rem;
-	}
-	.label {
-		margin: 0;
-		font-size: 0.8rem;
-		color: var(--ink-muted);
+		gap: 0;
 	}
 	.section-buttons {
 		display: flex;
@@ -585,19 +798,19 @@
 	}
 	.chip {
 		min-block-size: var(--target-size);
-		padding: 0.3rem 0.7rem;
+		padding: 0.25rem 0.75rem;
 		border: 1px solid var(--line);
 		border-radius: 999px;
 		background: transparent;
 		color: var(--ink-secondary);
 		font: inherit;
-		font-size: 0.85rem;
+		font-size: 0.84rem;
 		cursor: pointer;
 	}
 	.chip[aria-pressed='true'] {
-		background: var(--raised);
+		background: rgb(124 196 228 / 0.16);
 		color: var(--ink);
-		border-color: var(--ink-muted);
+		border-color: rgb(124 196 228 / 0.6);
 	}
 	@media (hover: hover) {
 		.chip:hover {
@@ -607,24 +820,22 @@
 	}
 
 	.hint {
-		margin: 0;
-		font-size: 0.82rem;
-		color: var(--ink-secondary);
-	}
-
-	details summary {
-		cursor: pointer;
+		margin: -0.4rem 0 0;
 		font-size: 0.8rem;
 		color: var(--ink-muted);
-		min-block-size: var(--target-size);
-		display: flex;
-		align-items: center;
+		text-wrap: pretty;
+	}
+	.sections .hint {
+		margin-block-start: 0.5rem;
 	}
 
 	footer {
 		display: grid;
-		gap: 0.3rem;
-		font-size: 0.78rem;
+		gap: 0.35rem;
+		padding-block-start: 1rem;
+		border-block-start: 1px solid var(--line);
+		font-size: 0.75rem;
+		line-height: 1.45;
 		color: var(--ink-muted);
 	}
 	footer p {
@@ -633,8 +844,16 @@
 	}
 	footer a {
 		color: var(--ink-secondary);
+		text-underline-offset: 2px;
 	}
 	.warn {
 		color: #f0b37a;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.track,
+		.track::after {
+			transition: none;
+		}
 	}
 </style>

@@ -4,7 +4,7 @@
 	Plain SVG: a few hundred to a few thousand circles is well within what SVG handles.
 -->
 <script lang="ts">
-	import { depthBand, magRadius } from '#lib/quakes/region.js';
+	import { DEPTH_BANDS, magClass, magRadius } from '#lib/quakes/region.js';
 	import { formatPht } from '#lib/quakes/format.js';
 	import { sectionLengthKm, type Section, type SectionPoint } from '#lib/quakes/section.js';
 
@@ -48,9 +48,8 @@
 	const plotW = $derived(Math.max(100, width - M.left - M.right));
 	const plotH = HEIGHT - M.top - M.bottom;
 
-	/** Smaller than on the map: a slice packs many quakes into a small area. */
-	// Shrink a little more in very dense slices (e.g. all years).
-	const dotScale = $derived(points.length > 3000 ? 0.4 : 0.55);
+	/** A little smaller in very dense slices (e.g. all years), so clusters keep their shape. */
+	const dotScale = $derived(points.length > 3000 ? 0.85 : 1);
 	const dotRadius = (mag: number) => Math.max(2, magRadius(mag) * dotScale);
 
 	const x = (km: number) => M.left + (km / length) * plotW;
@@ -68,8 +67,15 @@
 		return Array.from({ length: Math.floor(length / step) + 1 }, (_, i) => i * step);
 	});
 
-	// Draw big quakes first, so small ones stay on top and clickable.
-	const drawOrder = $derived([...points].sort((a, b) => b.quake.mag - a.quake.mag));
+	// Small quakes first, big ones on top, as on the map: the strongest are never buried.
+	// (Small ones stay clickable anyway: hits go to the nearest dot, not the topmost.)
+	const drawOrder = $derived([...points].sort((a, b) => a.quake.mag - b.quake.mag));
+	/** Depth classes that reach into the chart, with where each starts (km). */
+	const bands = $derived(
+		DEPTH_BANDS.map((b, i) => ({ ...b, top: i === 0 ? 0 : DEPTH_BANDS[i - 1].max })).filter(
+			(b) => b.top < maxDepth
+		)
+	);
 	const hovered = $derived(points.find((p) => p.quake.id === hoveredId));
 
 	let dotsCanvas: HTMLCanvasElement | undefined = $state();
@@ -94,12 +100,12 @@
 		const ctx = dotsCanvas && prepare(dotsCanvas, w);
 		if (!ctx) return;
 		ctx.lineWidth = 1;
-		ctx.strokeStyle = '#1b1b1d'; // surface ring, so overlapping dots stay separable
+		ctx.strokeStyle = '#0a1420'; // surface ring, so overlapping dots stay separable
 		for (const p of order) {
 			ctx.beginPath();
 			ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag), 0, Math.PI * 2);
-			ctx.globalAlpha = 0.92;
-			ctx.fillStyle = depthBand(p.quake.depth).hex;
+			ctx.globalAlpha = 0.95;
+			ctx.fillStyle = magClass(p.quake.mag).hex;
 			ctx.fill();
 			ctx.globalAlpha = 1;
 			ctx.stroke();
@@ -260,6 +266,16 @@
 					</text>
 				{/each}
 
+				<!-- Depth-class boundaries, matching the depth filter -->
+				{#each bands as b (b.key)}
+					{#if b.top > 0}
+						<line class="band" x1={M.left} x2={M.left + plotW} y1={y(b.top)} y2={y(b.top)} />
+					{/if}
+					<text class="bandlabel" x={M.left + plotW - 4} y={y(b.top) + 13} text-anchor="end">
+						{b.label}
+					</text>
+				{/each}
+
 				<!-- Distance labels -->
 				{#each distanceTicks as km (km)}
 					<text class="tick" x={x(km)} y={HEIGHT - 10} text-anchor="middle">{km} km</text>
@@ -278,7 +294,7 @@
 					style:left="{Math.min(pointer.x + 14, width - 190)}px"
 					style:top="{Math.max(pointer.y - 52, 0)}px"
 				>
-					<strong>M{hovered.quake.mag.toFixed(1)}</strong> · {Math.round(hovered.quake.depth)} km deep<br
+					<strong>M{hovered.quake.mag.toFixed(1)}</strong>, {Math.round(hovered.quake.depth)} km deep<br
 					/>
 					{Math.round(hovered.along)} km from A
 				</div>
@@ -392,7 +408,7 @@
 		cursor: pointer;
 	}
 	.grid {
-		stroke: rgb(255 255 255 / 0.07);
+		stroke: rgb(160 195 225 / 0.08);
 		stroke-width: 1;
 	}
 	.tick {
@@ -400,8 +416,16 @@
 		font-size: 11px;
 		font-variant-numeric: tabular-nums;
 	}
+	.band {
+		stroke: rgb(160 195 225 / 0.3);
+		stroke-dasharray: 6 4;
+	}
+	.bandlabel {
+		fill: var(--ink-muted);
+		font-size: 10.5px;
+	}
 	.end {
-		stroke: rgb(236 235 232 / 0.35);
+		stroke: rgb(124 196 228 / 0.5);
 		stroke-dasharray: 2 3;
 	}
 	.endlabel {
@@ -415,7 +439,7 @@
 		padding: 0.35rem 0.55rem;
 		border-radius: 6px;
 		border: 1px solid var(--line);
-		background: rgb(18 18 20 / 0.95);
+		background: rgb(10 20 32 / 0.95);
 		font-size: 0.8rem;
 		line-height: 1.35;
 		white-space: nowrap;
@@ -441,7 +465,7 @@
 	th {
 		position: sticky;
 		inset-block-start: 0;
-		background: rgb(18 18 20);
+		background: var(--abyss);
 		color: var(--ink-muted);
 		font-weight: 500;
 	}

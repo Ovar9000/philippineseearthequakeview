@@ -17,6 +17,12 @@ export const PH_FIT: [[number, number], [number, number]] = [
 	[PH_BOUNDS.maxLon, PH_BOUNDS.maxLat]
 ];
 
+/** How far the camera may wander: the archipelago plus its neighbouring seas, no further. */
+export const MAX_BOUNDS: [[number, number], [number, number]] = [
+	[106, -4],
+	[139, 29]
+];
+
 export interface DepthBand {
 	key: 'shallow' | 'intermediate' | 'deep';
 	label: string;
@@ -28,9 +34,10 @@ export interface DepthBand {
 }
 
 /**
- * Standard seismological depth classes. Ordinal, so one hue stepped light -> dark
- * ("deeper = darker"). Validated with the dataviz ordinal check against the dark
- * basemap's water colour #1b1b1d: monotone lightness, deep end 2.12:1.
+ * Standard seismological depth classes. Quakes are coloured by magnitude, so depth
+ * colours now only mark the depth filter and the cross-section's depth bands. Ordinal,
+ * one cool hue stepped light -> dark ("deeper = darker"), the opposite temperature to
+ * the magnitude ramp so the two never read as the same scale.
  */
 export const DEPTH_BANDS: DepthBand[] = [
 	{
@@ -63,19 +70,51 @@ export function depthBand(depthKm: number): DepthBand {
 	return DEPTH_BANDS.find((b) => depthKm < b.max) ?? DEPTH_BANDS[DEPTH_BANDS.length - 1];
 }
 
-/** Marker radius in CSS pixels. Grows faster than linear so big quakes stand out. */
-export function magRadius(mag: number): number {
-	const m = Math.max(mag, 0);
-	return 2 + 0.4 * m * m;
+export interface MagClass {
+	label: string;
+	/** Lower bound (inclusive); the first class starts at -Infinity. */
+	min: number;
+	hex: string;
+	rgb: [number, number, number];
 }
 
 /**
- * Shrink markers when many quakes are shown at once, so 45,000 dots don't bury the map.
- * The legend uses the same factor, so its size key stays accurate.
+ * Magnitude is shown by colour, in five classes. Ordinal, so one hue (orange) with
+ * lightness rising toward the big quakes: on a dark map the strongest shaking is the
+ * brightest, like heat. Each step is ~10× more ground motion than the one before.
+ * Generated in OKLCH and checked with the dataviz ordinal validator against the
+ * ocean (#0a1420, dimmest step 3.25:1) and the highest land tint (#343b33, 2.03:1).
+ */
+export const MAG_CLASSES: MagClass[] = [
+	{ label: 'Under 3', min: -Infinity, hex: '#985535', rgb: [152, 85, 53] },
+	{ label: '3–4', min: 3, hex: '#c7692c', rgb: [199, 105, 44] },
+	{ label: '4–5', min: 4, hex: '#ed8725', rgb: [237, 135, 37] },
+	{ label: '5–6', min: 5, hex: '#ffb256', rgb: [255, 178, 86] },
+	{ label: '6+', min: 6, hex: '#ffdf9f', rgb: [255, 223, 159] }
+];
+
+export function magClass(mag: number): MagClass {
+	for (let i = MAG_CLASSES.length - 1; i >= 0; i--)
+		if (mag >= MAG_CLASSES[i].min) return MAG_CLASSES[i];
+	return MAG_CLASSES[0];
+}
+
+/**
+ * Marker radius in CSS pixels. Colour carries magnitude, so size only nudges: an M7
+ * is under 3× the width of an M1 instead of the 20× a "true" energy scale would need,
+ * which is what turned big quakes into blobs that hid everything around them.
+ */
+export function magRadius(mag: number): number {
+	return 1.8 + 0.5 * Math.max(mag - 1, 0);
+}
+
+/**
+ * Shrink markers a little when many quakes are shown at once (the full history is
+ * ~45,000). The legend uses the same factor, so its size key stays accurate.
  */
 export function densityScale(count: number): number {
-	if (count > 20000) return 0.45;
-	if (count > 5000) return 0.65;
+	if (count > 20000) return 0.75;
+	if (count > 5000) return 0.85;
 	return 1;
 }
 

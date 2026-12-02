@@ -1,28 +1,33 @@
+/* Archivo: a variable grotesque with a width axis (62–125%). Wide for the title and
+   readouts, normal for running text. Self-hosted via Fontsource: no third-party requests. */
+@import '@fontsource-variable/archivo/wdth.css';
+
 :root {
 	color-scheme: dark;
 
-	/* Surfaces and ink, tuned to sit on the dark basemap. */
-	--panel: rgb(18 18 20 / 0.94);
-	--well: rgb(255 255 255 / 0.06);
-	--raised: rgb(255 255 255 / 0.12);
-	--line: rgb(255 255 255 / 0.1);
-	--ink: #ecebe8;
-	--ink-secondary: #b9b8b3;
-	--ink-muted: #8c8b86;
-	--accent: #86b6ef;
+	/*
+	 * Palette, taken from the bathymetric basemap (src/lib/map/style.ts):
+	 * the UI is cool and quiet so the warm magnitude colours are the only heat on screen.
+	 */
+	--abyss: #0a1420; /* deep ocean: page and map background */
+	--panel: rgb(10 20 32 / 0.9);
+	--well: rgb(160 195 225 / 0.07); /* recessed control tracks */
+	--raised: rgb(160 195 225 / 0.16); /* selected controls */
+	--line: rgb(160 195 225 / 0.14); /* chart-line hairlines */
+	--ink: #e8eef2;
+	--ink-secondary: #a9b8c4;
+	--ink-muted: #7d91a3;
+	--accent: #7cc4e4; /* cool: UI state only, never data */
 
-	--target-size: 24px;
+	--target-size: 28px;
+	--radius: 12px;
 
-	font-family:
-		system-ui,
-		-apple-system,
-		'Segoe UI',
-		Roboto,
-		sans-serif;
+	font-family: 'Archivo Variable', system-ui, sans-serif;
 	font-size: 15px;
-	line-height: 1.45;
+	line-height: 1.5;
+	font-variant-numeric: tabular-nums;
 	color: var(--ink);
-	background: #0c0c0c;
+	background: var(--abyss);
 }
 
 @media (pointer: coarse) {
@@ -53,21 +58,32 @@ body {
 	outline-offset: 2px;
 }
 
-/* MapLibre controls: match the dark panels. */
+::selection {
+	background: rgb(124 196 228 / 0.3);
+}
+
+/* MapLibre controls: match the panels. */
 .maplibregl-ctrl-group {
 	background: var(--panel) !important;
 	border: 1px solid var(--line);
+	border-radius: 10px !important;
+	box-shadow: none !important;
+	backdrop-filter: blur(12px);
 }
 .maplibregl-ctrl-group button + button {
 	border-top-color: var(--line) !important;
 }
 .maplibregl-ctrl-icon {
-	filter: invert(1) brightness(0.85);
+	filter: invert(1) brightness(0.8) sepia(0.2) hue-rotate(170deg);
 }
 .maplibregl-ctrl-attrib {
-	background: rgb(18 18 20 / 0.7) !important;
+	background: rgb(10 20 32 / 0.75) !important;
 	color: var(--ink-muted);
+	font-size: 11px;
 }
 .maplibregl-ctrl-attrib a {
 	color: var(--ink-secondary) !important;
+}
+.maplibregl-ctrl-attrib-button {
+	filter: invert(1) brightness(0.8);
 }

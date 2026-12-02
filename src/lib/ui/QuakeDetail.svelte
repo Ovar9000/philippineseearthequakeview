@@ -1,11 +1,15 @@
 <script lang="ts">
-	import { agencyName, depthBand, prettyRegion } from '#lib/quakes/region.js';
+	import { agencyName, depthBand, magClass, prettyRegion } from '#lib/quakes/region.js';
 	import { formatCoord, formatPht, formatRelative } from '#lib/quakes/format.js';
 	import type { Quake } from '#lib/quakes/types.js';
 
 	let { quake, onclose }: { quake: Quake; onclose: () => void } = $props();
 
 	const band = $derived(depthBand(quake.depth));
+	const mag = $derived(magClass(quake.mag));
+	/** Depth gauge scale: the deepest Philippine quakes are just under 700 km. */
+	const GAUGE_KM = 700;
+	const pct = (km: number) => `${(Math.min(km, GAUGE_KM) / GAUGE_KM) * 100}%`;
 
 	/** The agency's own page for the record we're showing. */
 	const link = $derived.by(() => {
@@ -39,6 +43,7 @@
 <article class="detail" aria-labelledby="detail-title">
 	<header>
 		<p class="mag">
+			<span class="key" style:background={mag.hex} aria-hidden="true"></span>
 			<span class="m">M</span>{quake.mag.toFixed(1)}
 			{#if quake.magType}<span class="type">{quake.magType}</span>{/if}
 		</p>
@@ -63,8 +68,14 @@
 		<div>
 			<dt>Depth</dt>
 			<dd>
-				<span class="swatch" style:background={band.hex} aria-hidden="true"></span>
-				{quake.depth.toFixed(0)} km · {band.label.toLowerCase()}
+				{quake.depth.toFixed(0)} km, {band.label.toLowerCase()}
+				<!-- Where this depth sits between the surface and 700 km, with the class boundaries. -->
+				<span class="gauge" aria-hidden="true">
+					<span class="tick" style:left={pct(70)}></span>
+					<span class="tick" style:left={pct(300)}></span>
+					<span class="marker" style:left={pct(quake.depth)}></span>
+				</span>
+				<span class="scale" aria-hidden="true"><span>0</span><span>700 km</span></span>
 			</dd>
 		</div>
 		<div>
@@ -93,11 +104,22 @@
 		align-items: start;
 	}
 	.mag {
+		display: flex;
+		align-items: baseline;
 		margin: 0;
-		font-size: 2.25rem;
-		font-weight: 650;
+		font-size: 2.4rem;
+		font-weight: 620;
+		font-stretch: 118%;
+		letter-spacing: -0.02em;
 		line-height: 1;
-		font-variant-numeric: tabular-nums;
+	}
+	.key {
+		align-self: center;
+		inline-size: 0.8rem;
+		block-size: 0.8rem;
+		margin-inline-end: 0.5rem;
+		border-radius: 50%;
+		box-shadow: 0 0 0 2px var(--abyss);
 	}
 	.m {
 		font-size: 1.2rem;
@@ -112,7 +134,7 @@
 	}
 	h2 {
 		margin: 0;
-		font-size: 1rem;
+		font-size: 1.05rem;
 		font-weight: 600;
 		text-wrap: balance;
 	}
@@ -138,13 +160,36 @@
 		color: var(--ink-muted);
 		font-size: 0.85rem;
 	}
-	.swatch {
-		display: inline-block;
-		inline-size: 0.7rem;
-		block-size: 0.7rem;
+	.gauge {
+		position: relative;
+		display: block;
+		block-size: 6px;
+		margin-block: 0.45rem 0.2rem;
+		border-radius: 3px;
+		/* Lighter near the surface, darker with depth: the same "deeper = darker" as the depth classes. */
+		background: linear-gradient(to right, rgb(183 211 246 / 0.35), rgb(24 79 149 / 0.5));
+	}
+	.tick {
+		position: absolute;
+		inset-block: -2px;
+		inline-size: 1px;
+		background: var(--ink-muted);
+	}
+	.marker {
+		position: absolute;
+		inset-block-start: 50%;
+		inline-size: 12px;
+		block-size: 12px;
+		translate: -50% -50%;
 		border-radius: 50%;
-		vertical-align: -0.05rem;
-		margin-inline-end: 0.2rem;
+		background: var(--ink);
+		box-shadow: 0 0 0 2px var(--abyss);
+	}
+	.scale {
+		display: flex;
+		justify-content: space-between;
+		font-size: 0.72rem;
+		color: var(--ink-muted);
 	}
 	.close {
 		display: grid;
