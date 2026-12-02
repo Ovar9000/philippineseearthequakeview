@@ -1,0 +1,67 @@
+:root {
+	color-scheme: dark;
+
+	/* Surfaces and ink, tuned to sit on the dark basemap. */
+	--panel: rgb(18 18 20 / 0.94);
+	--well: rgb(255 255 255 / 0.06);
+	--raised: rgb(255 255 255 / 0.12);
+	--line: rgb(255 255 255 / 0.1);
+	--ink: #ecebe8;
+	--ink-secondary: #b9b8b3;
+	--ink-muted: #8c8b86;
+	--accent: #86b6ef;
+
+	--target-size: 24px;
+
+	font-family:
+		system-ui,
+		-apple-system,
+		'Segoe UI',
+		Roboto,
+		sans-serif;
+	font-size: 15px;
+	line-height: 1.45;
+	color: var(--ink);
+	background: #0c0c0c;
+}
+
+@media (pointer: coarse) {
+	:root {
+		--target-size: 44px;
+	}
+}
+
+html,
+body {
+	margin: 0;
+	block-size: 100%;
+}
+
+body {
+	overflow-wrap: break-word;
+}
+
+:where(a):focus-visible,
+:where(button):focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+/* MapLibre controls: match the dark panels. */
+.maplibregl-ctrl-group {
+	background: var(--panel) !important;
+	border: 1px solid var(--line);
+}
+.maplibregl-ctrl-group button + button {
+	border-top-color: var(--line) !important;
+}
+.maplibregl-ctrl-icon {
+	filter: invert(1) brightness(0.85);
+}
+.maplibregl-ctrl-attrib {
+	background: rgb(18 18 20 / 0.7) !important;
+	color: var(--ink-muted);
+}
+.maplibregl-ctrl-attrib a {
+	color: var(--ink-secondary) !important;
+}
