@@ -1,5 +1,5 @@
 /**
- * The basemap, styled like a bathymetric chart rather than a road map.
+ * The basemap, styled like a bathymetric chart rather than a road map, in graphite.
  *
  * - Elevation tiles (one DEM covering land AND seafloor) are tinted by height/depth
  *   and hill-shaded, so trenches like the 10 km deep Philippine Trench are visible.
@@ -12,22 +12,26 @@ import type { StyleSpecification } from 'maplibre-gl';
 import { PH_BOUNDS } from '#lib/quakes/region.js';
 
 /** Colours shared with the overlay layers and the page CSS (app.css). */
-export const ABYSS = '#0a1420';
+export const ABYSS = '#0e0f12';
 
-/** Elevation in metres → colour. Deeper water is darker; land stays dark so quakes pop. */
+/**
+ * Elevation in metres → colour, in graphite: near-neutral greys, sea a touch cool and
+ * land a touch warm so the coast still reads. Deeper water is darker; the highest land
+ * (#3a3835) stays dark enough for the dimmest quake colour to clear 2:1.
+ */
 const RELIEF: [number, string][] = [
-	[-10500, '#03080f'],
-	[-7000, '#050d17'],
-	[-5000, '#081321'],
-	[-3000, '#0b1a2b'],
-	[-1500, '#0f2234'],
-	[-200, '#14304a'],
-	[-1, '#1b3d58'],
-	[0, '#1d2824'],
-	[300, '#212d28'],
-	[1000, '#29332d'],
-	[2000, '#323a32'],
-	[3000, '#3c4038']
+	[-10500, '#08090b'],
+	[-7000, '#0b0c0e'],
+	[-5000, '#0e0f12'],
+	[-3000, '#121316'],
+	[-1500, '#16181b'],
+	[-200, '#1c1e22'],
+	[-1, '#25282d'],
+	[0, '#28272a'],
+	[300, '#2b2a2a'],
+	[1000, '#302f2d'],
+	[2000, '#353331'],
+	[3000, '#3a3835']
 ];
 
 /** The focus box, slightly larger than the quake query box so edge quakes don't touch the frame. */
@@ -138,7 +142,7 @@ export const mapStyle: StyleSpecification = {
 			paint: {
 				'hillshade-exaggeration': 0.45,
 				'hillshade-shadow-color': 'rgba(0, 0, 0, 0.55)',
-				'hillshade-highlight-color': 'rgba(180, 210, 235, 0.10)',
+				'hillshade-highlight-color': 'rgba(235, 232, 225, 0.09)',
 				'hillshade-accent-color': 'rgba(0, 0, 0, 0)'
 			}
 		},
@@ -149,7 +153,7 @@ export const mapStyle: StyleSpecification = {
 			'source-layer': 'water',
 			filter: ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false],
 			paint: {
-				'line-color': 'rgba(150, 190, 220, 0.28)',
+				'line-color': 'rgba(225, 222, 215, 0.24)',
 				'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.5, 9, 1.1]
 			}
 		},
@@ -160,7 +164,7 @@ export const mapStyle: StyleSpecification = {
 			'source-layer': 'boundary',
 			filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
 			paint: {
-				'line-color': 'rgba(170, 190, 205, 0.35)',
+				'line-color': 'rgba(210, 208, 200, 0.3)',
 				'line-width': 0.8,
 				'line-dasharray': [3, 2]
 			}
@@ -179,7 +183,7 @@ export const mapStyle: StyleSpecification = {
 				'text-max-width': 7
 			},
 			paint: {
-				'text-color': 'rgba(120, 160, 195, 0.75)',
+				'text-color': 'rgba(165, 168, 172, 0.7)',
 				'text-halo-color': ABYSS,
 				'text-halo-width': 1
 			}
@@ -197,7 +201,7 @@ export const mapStyle: StyleSpecification = {
 				'text-size': 11
 			},
 			paint: {
-				'text-color': 'rgba(190, 200, 190, 0.6)',
+				'text-color': 'rgba(200, 196, 188, 0.6)',
 				'text-halo-color': ABYSS,
 				'text-halo-width': 1
 			}
@@ -216,7 +220,7 @@ export const mapStyle: StyleSpecification = {
 				'text-letter-spacing': 0.08
 			},
 			paint: {
-				'text-color': 'rgba(170, 185, 195, 0.45)',
+				'text-color': 'rgba(190, 190, 186, 0.45)',
 				'text-halo-color': ABYSS,
 				'text-halo-width': 1
 			}
@@ -235,7 +239,7 @@ export const mapStyle: StyleSpecification = {
 			id: 'neatline',
 			type: 'line',
 			source: 'neatline',
-			paint: { 'line-color': 'rgba(170, 195, 215, 0.35)', 'line-width': 1 }
+			paint: { 'line-color': 'rgba(215, 212, 205, 0.3)', 'line-width': 1 }
 		},
 		{
 			id: 'ticks',
@@ -255,7 +259,7 @@ export const mapStyle: StyleSpecification = {
 				] as unknown as [number, number],
 				'text-allow-overlap': true
 			},
-			paint: { 'text-color': 'rgba(150, 175, 195, 0.7)' }
+			paint: { 'text-color': 'rgba(170, 170, 166, 0.7)' }
 		}
 	]
 };
@@ -276,7 +280,7 @@ function cityLayers(
 			filter,
 			paint: {
 				'circle-radius': 2,
-				'circle-color': 'rgba(225, 232, 236, 0.75)',
+				'circle-color': 'rgba(236, 235, 230, 0.75)',
 				'circle-stroke-color': ABYSS,
 				'circle-stroke-width': 1
 			}
@@ -296,8 +300,8 @@ function cityLayers(
 				'text-offset': [0.6, 0]
 			},
 			paint: {
-				'text-color': 'rgba(225, 232, 236, 0.82)',
-				'text-halo-color': 'rgba(10, 20, 32, 0.9)',
+				'text-color': 'rgba(236, 235, 230, 0.82)',
+				'text-halo-color': 'rgba(14, 15, 18, 0.9)',
 				'text-halo-width': 1.2
 			}
 		}

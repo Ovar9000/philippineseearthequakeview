@@ -167,7 +167,7 @@
 		margin-block: 0.45rem 0.2rem;
 		border-radius: 3px;
 		/* Lighter near the surface, darker with depth: the same "deeper = darker" as the depth classes. */
-		background: linear-gradient(to right, rgb(183 211 246 / 0.35), rgb(24 79 149 / 0.5));
+		background: linear-gradient(to right, rgb(216 215 210 / 0.35), rgb(100 99 95 / 0.6));
 	}
 	.tick {
 		position: absolute;

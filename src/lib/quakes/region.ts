@@ -35,9 +35,9 @@ export interface DepthBand {
 
 /**
  * Standard seismological depth classes. Quakes are coloured by magnitude, so depth
- * colours now only mark the depth filter and the cross-section's depth bands. Ordinal,
- * one cool hue stepped light -> dark ("deeper = darker"), the opposite temperature to
- * the magnitude ramp so the two never read as the same scale.
+ * colours only mark the depth filter and chart bands. Neutral greys stepped light ->
+ * dark ("deeper = darker"), so they never compete with the magnitude colours.
+ * Checked with the dataviz ordinal validator on the panel (#131417): deep end 3.06:1.
  */
 export const DEPTH_BANDS: DepthBand[] = [
 	{
@@ -45,26 +45,29 @@ export const DEPTH_BANDS: DepthBand[] = [
 		label: 'Shallow',
 		range: '0–70 km',
 		max: 70,
-		hex: '#b7d3f6',
-		rgb: [183, 211, 246]
+		hex: '#d8d7d2',
+		rgb: [216, 215, 210]
 	},
 	{
 		key: 'intermediate',
 		label: 'Intermediate',
 		range: '70–300 km',
 		max: 300,
-		hex: '#3987e5',
-		rgb: [57, 135, 229]
+		hex: '#9a9994',
+		rgb: [154, 153, 148]
 	},
 	{
 		key: 'deep',
 		label: 'Deep',
 		range: '300+ km',
 		max: Infinity,
-		hex: '#184f95',
-		rgb: [24, 79, 149]
+		hex: '#64635f',
+		rgb: [100, 99, 95]
 	}
 ];
+
+/** The depth filter's scale: the deepest Philippine quakes are just under 700 km. */
+export const DEPTH_MAX_KM = 700;
 
 export function depthBand(depthKm: number): DepthBand {
 	return DEPTH_BANDS.find((b) => depthKm < b.max) ?? DEPTH_BANDS[DEPTH_BANDS.length - 1];
@@ -79,19 +82,23 @@ export interface MagClass {
 }
 
 /**
- * Magnitude is shown by colour, in five classes. Ordinal, so one hue (orange) with
- * lightness rising toward the big quakes: on a dark map the strongest shaking is the
- * brightest, like heat. Each step is ~10× more ground motion than the one before.
- * Generated in OKLCH and checked with the dataviz ordinal validator against the
- * ocean (#0a1420, dimmest step 3.25:1) and the highest land tint (#343b33, 2.03:1).
+ * Magnitude is shown by colour, in five classes: violet → magenta → pink → salmon →
+ * pale yellow, with lightness rising toward the big quakes, so on the dark graphite map
+ * the strongest shaking is the brightest. Each step is ~10× more ground motion than the
+ * one before. Generated in OKLCH; checked with the dataviz ordinal validator (monotone
+ * lightness, visible steps) against the sea (#0e0f12, dimmest step 3.83:1), the coastal
+ * shelf (#25282d, 2.95:1) and the highest land tint (#3a3835, 2.33:1).
  */
 export const MAG_CLASSES: MagClass[] = [
-	{ label: 'Under 3', min: -Infinity, hex: '#985535', rgb: [152, 85, 53] },
-	{ label: '3–4', min: 3, hex: '#c7692c', rgb: [199, 105, 44] },
-	{ label: '4–5', min: 4, hex: '#ed8725', rgb: [237, 135, 37] },
-	{ label: '5–6', min: 5, hex: '#ffb256', rgb: [255, 178, 86] },
-	{ label: '6+', min: 6, hex: '#ffdf9f', rgb: [255, 223, 159] }
+	{ label: 'Under 3', min: -Infinity, hex: '#8557c8', rgb: [133, 87, 200] },
+	{ label: '3–4', min: 3, hex: '#ce50c7', rgb: [206, 80, 199] },
+	{ label: '4–5', min: 4, hex: '#fc69ab', rgb: [252, 105, 171] },
+	{ label: '5–6', min: 5, hex: '#ffa8a0', rgb: [255, 168, 160] },
+	{ label: '6+', min: 6, hex: '#feeba6', rgb: [254, 235, 166] }
 ];
+
+/** The magnitude filter's scale. At its minimum the filter is off (shows everything). */
+export const MAG_SLIDER = { min: 1, max: 7, step: 0.1 } as const;
 
 export function magClass(mag: number): MagClass {
 	for (let i = MAG_CLASSES.length - 1; i >= 0; i--)
@@ -100,22 +107,28 @@ export function magClass(mag: number): MagClass {
 }
 
 /**
- * Marker radius in CSS pixels. Colour carries magnitude, so size only nudges: an M7
- * is under 3× the width of an M1 instead of the 20× a "true" energy scale would need,
- * which is what turned big quakes into blobs that hid everything around them.
+ * Marker radius in CSS pixels. Colour carries magnitude, so size only nudges: an M7 is
+ * about 2.4× the width of an M1 (a "true" energy scale would need 20×+, which is what
+ * turns big quakes into blobs that hide their neighbours). Kept small so clusters keep
+ * their shape instead of merging into one patch.
  */
 export function magRadius(mag: number): number {
-	return 1.8 + 0.5 * Math.max(mag - 1, 0);
+	return 1.3 + 0.3 * Math.max(mag - 1, 0);
+}
+
+/** Shrink markers a little more when many quakes are shown at once (full history ~45,000). */
+export function densityScale(count: number): number {
+	if (count > 20000) return 0.8;
+	if (count > 5000) return 0.9;
+	return 1;
 }
 
 /**
- * Shrink markers a little when many quakes are shown at once (the full history is
- * ~45,000). The legend uses the same factor, so its size key stays accurate.
+ * Markers grow gently as you zoom in (they're tiny at country scale), up to 2× at
+ * street-ish zoom (from zoom 6.5, just past the whole-country view). Applied on the GPU as deck.gl's radiusScale.
  */
-export function densityScale(count: number): number {
-	if (count > 20000) return 0.75;
-	if (count > 5000) return 0.85;
-	return 1;
+export function zoomScale(zoom: number): number {
+	return Math.min(2, Math.max(1, 1 + (zoom - 6.5) * 0.3));
 }
 
 /** Agency codes seen in the EMSC and USGS feeds for this region. */

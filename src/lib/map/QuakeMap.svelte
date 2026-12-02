@@ -26,7 +26,8 @@
 		MAX_BOUNDS,
 		PH_BOUNDS,
 		PH_FIT,
-		prettyRegion
+		prettyRegion,
+		zoomScale
 	} from '#lib/quakes/region.js';
 	import { swathPolygon, type LonLat, type Section } from '#lib/quakes/section.js';
 	import type { MapView, Quake } from '#lib/quakes/types.js';
@@ -49,6 +50,17 @@
 		showFaults?: boolean;
 		/** Vertical exaggeration applied to depth in the tilted view. */
 		exaggeration?: number;
+		/**
+		 * Time filter, in ms. Quakes outside `range` are hidden on the GPU, so moving the
+		 * time slider never re-sends the points. `origin` is where filter values start
+		 * counting (see `minutes` below).
+		 */
+		time: { origin: number; range: [number, number] };
+		/**
+		 * Playback: show only the quakes of the last `trail` ms before `t`, fading out with
+		 * age, and ring each new arrival. Null when not playing.
+		 */
+		play?: { t: number; trail: number } | null;
 		onselect: (id: string | null) => void;
 		ondraw?: (a: LonLat, b: LonLat) => void;
 	}
@@ -63,17 +75,21 @@
 		drawing = false,
 		showFaults = true,
 		exaggeration = 2,
+		time,
+		play = null,
 		onselect,
 		ondraw
 	}: Props = $props();
 
-	/** Ocean colour (style.ts ABYSS), as a "surface ring" so overlapping dots stay separable. */
-	const SURFACE: [number, number, number] = [10, 20, 32];
-	const INK: [number, number, number] = [232, 238, 242];
-	/** UI accent (cool), kept apart from the warm magnitude colours. */
-	const ACCENT: [number, number, number] = [124, 196, 228];
-	/** Depth scaffold colour: the cool blue of the chart lines. */
-	const GRID: [number, number, number] = [130, 172, 205];
+	/** Sea colour (style.ts ABYSS), as a "surface ring" so overlapping dots stay separable. */
+	const SURFACE: [number, number, number] = [14, 15, 18];
+	const INK: [number, number, number] = [236, 235, 230];
+	/** UI accent (chalk), kept neutral so magnitude colours are the only colour. */
+	const ACCENT: [number, number, number] = [228, 225, 216];
+	/** Depth scaffold colour: a warm grey, like pencil lines on a chart. */
+	const GRID: [number, number, number] = [190, 187, 178];
+	/** Fewer quakes than this get a thin dark outline; more, and outlines turn to noise. */
+	const OUTLINE_MAX = 800;
 	/** How far down the section "curtain" reaches in the depth view, km. */
 	const CURTAIN_KM = 700;
 	/**
@@ -88,7 +104,10 @@
 	let map: MlMap | undefined;
 	let overlay: MapboxOverlay | undefined;
 	let layerKit: typeof import('@deck.gl/layers') | undefined;
+	/** GPU time filter, shared by the layers that draw quakes. Created once deck.gl loads. */
+	let timeFilter: import('@deck.gl/core').LayerExtension[] = [];
 	let ready = $state(false);
+	let zoom = $state(5);
 	let geology = $state.raw<FaultFile | null>(null);
 
 	// While drawing: the first clicked point, and where the pointer is now.
@@ -101,6 +120,27 @@
 	const sorted = $derived([...quakes].sort((a, b) => a.mag - b.mag));
 	/** Look up quakes by id, for the highlight layer. */
 	const byId = $derived(new Map(quakes.map((q) => [q.id, q])));
+	/** In time order, to find the quakes that just "arrived" during playback by binary search. */
+	const byTime = $derived([...quakes].sort((a, b) => a.time - b.time));
+
+	/**
+	 * Filter values are minutes since `time.origin` (the start of the loaded window).
+	 * The GPU compares them as 32-bit floats; minutes since 1900 would lose precision,
+	 * minutes since the window start stay exact enough even for 125 years.
+	 */
+	const minutes = (ms: number) => (ms - time.origin) / 60_000;
+
+	/** Index of the first quake at or after `t` in `byTime`. */
+	function firstAtOrAfter(t: number): number {
+		let lo = 0;
+		let hi = byTime.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >> 1;
+			if (byTime[mid].time < t) lo = mid + 1;
+			else hi = mid;
+		}
+		return lo;
+	}
 
 	const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -136,10 +176,12 @@
 	 */
 	function framePadding() {
 		const phone = innerWidth <= 640;
+		/** The timeline dock along the bottom (about 7.6rem), plus a margin. */
+		const dock = 135;
 		return {
-			top: phone ? Math.round(innerHeight * 0.5) : 24,
+			top: phone ? Math.round(innerHeight * 0.42) : 24,
 			right: phone ? 16 : 48,
-			bottom: !phone && section ? 320 : 48,
+			bottom: dock + (!phone && section ? 320 : 16),
 			left: phone ? 16 : 380
 		};
 	}
@@ -152,15 +194,18 @@
 			const [
 				{ Map, NavigationControl, AttributionControl, setWorkerUrl },
 				{ MapboxOverlay },
-				layers
+				layers,
+				{ DataFilterExtension }
 			] = await Promise.all([
 				import('maplibre-gl'),
 				import('@deck.gl/mapbox'),
-				import('@deck.gl/layers')
+				import('@deck.gl/layers'),
+				import('@deck.gl/extensions')
 			]);
 			if (disposed) return;
 			setWorkerUrl(workerUrl);
 			layerKit = layers;
+			timeFilter = [new DataFilterExtension({ filterSize: 1 })];
 
 			map = new Map({
 				container,
@@ -168,12 +213,20 @@
 				bounds: frameBounds(PH_FIT),
 				fitBoundsOptions: { padding: framePadding(), ...CAMERA[view] },
 				maxBounds: MAX_BOUNDS,
-				maxPitch: 80,
+				maxPitch: 75,
 				attributionControl: false,
-				dragRotate: true
+				// 'linear': a sideways drag turns the map the same way anywhere on screen.
+				// The default 'circular' turns it like a wheel around the centre, which
+				// spins fast and flips direction above vs below the centre.
+				dragRotate: { around: 'center', movement: 'linear' }
 			});
+			// Half MapLibre's default zoom speed for mouse wheels and trackpads: at country
+			// scale one notch was jumping a whole region in or out.
+			map.scrollZoom.setWheelZoomRate(1 / 900);
+			map.scrollZoom.setZoomRate(1 / 200);
 			map.addControl(new NavigationControl({ visualizePitch: true }), 'bottom-right');
 			map.addControl(new AttributionControl({ compact: true }), 'bottom-right');
+			map.on('zoom', () => (zoom = map?.getZoom() ?? zoom));
 
 			overlay = new MapboxOverlay({
 				interleaved: false,
@@ -290,10 +343,29 @@
 		const cursor = drawCursor;
 		const lookup = byId;
 		const geo = showFaults ? geology : null;
-		const sizeScale = densityScale(data.length);
-		const dense = sizeScale < 1;
+		const origin = time.origin;
+		const range = time.range;
+		const playing = play;
+		const sizeScale = densityScale(data.length) * zoomScale(zoom);
+		const dense = data.length > OUTLINE_MAX;
 		if (!layerKit) return [];
 		const { ScatterplotLayer, LineLayer, PathLayer, PolygonLayer, TextLayer } = layerKit;
+
+		// Time filtering happens on the GPU: only these two small ranges change while the
+		// slider moves or playback runs. During playback the window trails the playhead,
+		// and quakes fade out (dimmer and smaller) over the older half of the window.
+		const timeProps = {
+			extensions: timeFilter,
+			getFilterValue: (q: Quake) => minutes(q.time),
+			filterRange: (playing
+				? [minutes(playing.t - playing.trail), minutes(playing.t)]
+				: [minutes(range[0]), minutes(range[1])]) as [number, number],
+			filterSoftRange: playing
+				? ([minutes(playing.t - playing.trail * 0.55), minutes(playing.t)] as [number, number])
+				: null,
+			filterTransformSize: true,
+			filterTransformColor: true
+		};
 
 		// deck.gl works in metres; depth is km below the surface, so z is negative.
 		const zOf = (depthKm: number) => (tilted ? -depthKm * 1000 * exag : 0);
@@ -353,7 +425,7 @@
 					data: geo.faults,
 					pickable: !drawing,
 					getPath: (f) => f.path,
-					getColor: [214, 204, 186, 110],
+					getColor: [200, 196, 186, 95],
 					getWidth: 1.2,
 					widthUnits: 'pixels',
 					widthMinPixels: 1
@@ -363,7 +435,7 @@
 					data: geo.trenches,
 					pickable: !drawing,
 					getPath: (f) => f.path,
-					getColor: [200, 220, 236, 120],
+					getColor: [232, 229, 220, 125],
 					getWidth: 1.8,
 					widthUnits: 'pixels'
 				}),
@@ -373,7 +445,7 @@
 					getPosition: (l) => l.at,
 					getText: (l) => l.name,
 					getSize: 12,
-					getColor: [226, 236, 244, 210],
+					getColor: [236, 235, 230, 210],
 					getTextAnchor: 'start',
 					getPixelOffset: [10, 0],
 					fontFamily: FONT,
@@ -460,7 +532,12 @@
 					getColor: (q) => [...GRID, !inside || inside.has(q.id) ? (dense ? 14 : 30) : 8],
 					getWidth: 1,
 					widthUnits: 'pixels',
-					updateTriggers: { getTargetPosition: [tilted, exag], getColor: [inside, dense] }
+					...timeProps,
+					updateTriggers: {
+						getTargetPosition: [tilted, exag],
+						getColor: [inside, dense],
+						getFilterValue: origin
+					}
 				})
 			);
 		}
@@ -474,6 +551,7 @@
 				// When thousands of quakes overlap, outlines turn into noise. Drop them and let
 				// semi-transparent dots build up brightness where quakes cluster.
 				stroked: !dense,
+				...timeProps,
 				radiusUnits: 'pixels',
 				lineWidthUnits: 'pixels',
 				// Applied on the GPU: changing it doesn't recompute any per-quake values.
@@ -484,7 +562,7 @@
 					const [r, g, b] = magClass(q.mag).rgb;
 					// Outside the active cross-section, fade quakes back so the slice stands out.
 					const dim = inside && !inside.has(q.id);
-					return [r, g, b, dim ? 40 : dense ? 190 : 240];
+					return [r, g, b, dim ? 40 : dense ? 150 : 235];
 				},
 				getLineColor: (q) => (inside && !inside.has(q.id) ? [...SURFACE, 60] : [...SURFACE, 230]),
 				getLineWidth: 1,
@@ -495,10 +573,40 @@
 				updateTriggers: {
 					getPosition: [tilted, exag],
 					getFillColor: [inside, dense],
-					getLineColor: inside
+					getLineColor: inside,
+					getFilterValue: origin
 				}
 			})
 		);
+
+		if (playing && !reducedMotion()) {
+			// Arrivals: each quake the playhead has just passed gets a ring that expands and
+			// fades, so new activity catches the eye. Found by binary search in the
+			// time-sorted list, so it's a handful of points per frame, not the whole set.
+			const ripple = Math.max(playing.trail * 0.2, 1);
+			const arrived = byTime.slice(firstAtOrAfter(playing.t - ripple), firstAtOrAfter(playing.t));
+			const age = (q: Quake) => Math.min(1, Math.max(0, (playing.t - q.time) / ripple));
+			layers.push(
+				new ScatterplotLayer<Quake>({
+					id: 'arrivals',
+					data: arrived,
+					billboard: tilted,
+					filled: false,
+					stroked: true,
+					radiusUnits: 'pixels',
+					lineWidthUnits: 'pixels',
+					getPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
+					getRadius: (q) => magRadius(q.mag) * sizeScale + 2 + age(q) * (6 + q.mag * 2.5),
+					getLineColor: (q) => [...magClass(q.mag).rgb, Math.round(230 * (1 - age(q)))],
+					getLineWidth: 1.5,
+					updateTriggers: {
+						getPosition: [tilted, exag],
+						getRadius: [playing.t, sizeScale],
+						getLineColor: playing.t
+					}
+				})
+			);
+		}
 
 		// Selected / hovered quakes get a ring in a separate tiny layer. Putting the
 		// ring into the main layer would make deck.gl recompute colours for every quake
@@ -557,12 +665,12 @@
 	}
 
 	const TOOLTIP_STYLE = {
-		background: 'rgba(10, 20, 32, 0.95)',
-		color: '#e8eef2',
+		background: 'rgba(19, 20, 23, 0.96)',
+		color: '#ecebe6',
 		font: '13px/1.45 "Archivo Variable", system-ui, sans-serif',
 		padding: '7px 10px',
 		borderRadius: '8px',
-		border: '1px solid rgba(160, 195, 225, 0.18)',
+		border: '1px solid rgba(255, 255, 255, 0.12)',
 		maxWidth: '16rem'
 	};
 
@@ -609,7 +717,7 @@
 	.map {
 		position: absolute;
 		inset: 0;
-		background: #0a1420;
+		background: #0e0f12;
 		/* deck.gl draws into MapLibre's control container (z-index 2). Without its own
 		   stacking context, that would put the quake dots above the page's panels. */
 		isolation: isolate;

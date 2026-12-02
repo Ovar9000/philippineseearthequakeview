@@ -1,10 +1,17 @@
 <script lang="ts">
 	import QuakeMap from '#lib/map/QuakeMap.svelte';
 	import Filters from '#lib/ui/Filters.svelte';
+	import Timeline from '#lib/ui/Timeline.svelte';
 	import QuakeDetail from '#lib/ui/QuakeDetail.svelte';
 	import CrossSection from '#lib/ui/CrossSection.svelte';
 	import { formatRelative } from '#lib/quakes/format.js';
-	import { DEPTH_BANDS, depthBand, MAG_CLASSES, type DepthBand } from '#lib/quakes/region.js';
+	import {
+		depthBand,
+		DEPTH_MAX_KM,
+		MAG_CLASSES,
+		MAG_SLIDER,
+		type DepthBand
+	} from '#lib/quakes/region.js';
 	import {
 		CUSTOM_HALF_WIDTH_KM,
 		projectOntoSection,
@@ -39,16 +46,17 @@
 		all: 'since 1901'
 	};
 
+	/** Start of the "All" window: the catalogue's first quake is from December 1901. */
+	const HISTORY_START = Date.UTC(1901, 0, 1);
+	const DAY_MS = 86_400_000;
+
 	let days = $state<TimeWindow>(30);
 	// The underground view is the point of the atlas, so it's where you land.
 	let view = $state<MapView>('depth');
-	/** Index into MAG_CLASSES of the smallest magnitude class shown. */
-	let minClass = $state(0);
-	let depthOn = $state<Record<DepthBand['key'], boolean>>({
-		shallow: true,
-		intermediate: true,
-		deep: true
-	});
+	/** Smallest magnitude shown; MAG_SLIDER.min means "all sizes". */
+	let magMin = $state<number>(MAG_SLIDER.min);
+	/** Depth range shown, km; DEPTH_MAX_KM at the top includes anything deeper. */
+	let depthRange = $state<[number, number]>([0, DEPTH_MAX_KM]);
 	let showFaults = $state(true);
 	let selectedId = $state<string | null>(null);
 
@@ -61,16 +69,40 @@
 
 	let mapRef: ReturnType<typeof QuakeMap> | undefined = $state();
 
-	const minMag = $derived(MAG_CLASSES[minClass].min);
-	const visible = $derived(
-		quakes.filter((q) => q.mag >= minMag && depthOn[depthBand(q.depth).key])
+	// --- time ---------------------------------------------------------------------
+	/** The loaded window, from the window buttons. */
+	const domain = $derived<[number, number]>([
+		days === 'all' ? HISTORY_START : now - days * DAY_MS,
+		now
+	]);
+	/** A range picked on the timeline; null means "the whole window" (and follows it live). */
+	let timeSelection = $state<[number, number] | null>(null);
+	const timeRange = $derived<[number, number]>(
+		timeSelection
+			? [Math.max(timeSelection[0], domain[0]), Math.min(timeSelection[1], domain[1])]
+			: domain
 	);
+	let playhead = $state<number | null>(null);
+	let playing = $state(false);
+	/** During playback the map shows the quakes of this much time before the playhead. */
+	const trail = $derived(Math.max((timeRange[1] - timeRange[0]) / 15, 60 * 60_000));
 
-	// Legend counts, cross-filtered: each filter's counts respect only the other filter.
+	// --- filters --------------------------------------------------------------------
+	const minMag = $derived(magMin <= MAG_SLIDER.min ? -Infinity : magMin);
+	const inDepth = (q: Quake) =>
+		q.depth >= depthRange[0] && (depthRange[1] >= DEPTH_MAX_KM || q.depth <= depthRange[1]);
+	const inTime = (q: Quake) => q.time >= timeRange[0] && q.time <= timeRange[1];
+
+	/** What the map gets: time is filtered on the GPU there, so the slider stays smooth. */
+	const mapQuakes = $derived(quakes.filter((q) => q.mag >= minMag && inDepth(q)));
+	/** Everything the text, counts and charts describe: all three filters. */
+	const visible = $derived(mapQuakes.filter(inTime));
+
+	// Legend counts, cross-filtered: each filter's counts respect the other filters only.
 	const magCounts = $derived.by(() => {
 		const c = MAG_CLASSES.map(() => 0);
 		for (const q of quakes) {
-			if (!depthOn[depthBand(q.depth).key]) continue;
+			if (!inDepth(q) || !inTime(q)) continue;
 			let i = MAG_CLASSES.length - 1;
 			while (i > 0 && q.mag < MAG_CLASSES[i].min) i--;
 			c[i]++;
@@ -79,10 +111,22 @@
 	});
 	const depthCounts = $derived.by(() => {
 		const c: Record<DepthBand['key'], number> = { shallow: 0, intermediate: 0, deep: 0 };
-		for (const q of quakes) if (q.mag >= minMag) c[depthBand(q.depth).key]++;
+		for (const q of quakes) if (q.mag >= minMag && inTime(q)) c[depthBand(q.depth).key]++;
 		return c;
 	});
-	const allDepthsOff = $derived(DEPTH_BANDS.every((b) => !depthOn[b.key]));
+
+	/** "in the last 30 days", or the dates of a range picked on the timeline. */
+	const rangeDate = new Intl.DateTimeFormat('en-PH', {
+		year: 'numeric',
+		month: 'short',
+		day: 'numeric',
+		timeZone: 'Asia/Manila'
+	});
+	const periodPhrase = $derived(
+		timeSelection
+			? `between ${rangeDate.format(timeRange[0])} and ${rangeDate.format(timeRange[1])}`
+			: WINDOW_PHRASE[String(days)]
+	);
 	const selected = $derived(selectedId ? quakes.find((q) => q.id === selectedId) : undefined);
 	const largest = $derived(
 		visible.reduce<Quake | undefined>((a, q) => (!a || q.mag > a.mag ? q : a), undefined)
@@ -195,6 +239,10 @@
 	$effect(() => {
 		const d = days;
 		status = 'loading';
+		// A new window starts with its whole range selected and playback stopped.
+		timeSelection = null;
+		playing = false;
+		playhead = null;
 		load(d);
 
 		const every = refreshMs(d);
@@ -239,7 +287,7 @@
 <main class:has-section={!!section}>
 	<QuakeMap
 		bind:this={mapRef}
-		quakes={visible}
+		quakes={mapQuakes}
 		{view}
 		{selectedId}
 		{hoveredId}
@@ -247,6 +295,8 @@
 		{inSection}
 		{drawing}
 		{showFaults}
+		time={{ origin: domain[0], range: timeRange }}
+		play={playhead !== null ? { t: playhead, trail } : null}
 		onselect={(id) => (selectedId = id)}
 		ondraw={finishDrawing}
 	/>
@@ -257,15 +307,13 @@
 			<p class="summary" aria-live="polite">
 				{#if status === 'loading' && quakes.length === 0}
 					Loading earthquakes…
-				{:else if allDepthsOff}
-					All depth classes are switched off. Switch one on below to see earthquakes.
 				{:else if visible.length === 0}
-					No earthquakes match these filters {WINDOW_PHRASE[String(days)]}. Try a longer time window
-					or a smaller magnitude.
+					No earthquakes match these filters {periodPhrase}. Try a longer time range, a smaller
+					magnitude or a wider depth range.
 				{:else}
 					<strong>{visible.length.toLocaleString()}</strong>
 					{visible.length === 1 ? 'earthquake' : 'earthquakes'}
-					{WINDOW_PHRASE[String(days)]}.
+					{periodPhrase}.
 					{#if largest && deepest}
 						The strongest was
 						<button type="button" class="link" onclick={() => pick(largest)}>
@@ -332,7 +380,7 @@
 		</fieldset>
 
 		<div class="group">
-			<Filters {magCounts} {depthCounts} bind:minClass bind:depthOn />
+			<Filters {magCounts} {depthCounts} bind:magMin bind:depthRange />
 		</div>
 
 		<label class="switch">
@@ -410,6 +458,17 @@
 		</footer>
 	</aside>
 
+	<div class="panel dock">
+		<Timeline
+			quakes={mapQuakes}
+			{domain}
+			range={timeRange}
+			bind:playhead
+			bind:playing
+			onrange={(r) => (timeSelection = r[0] <= domain[0] && r[1] >= domain[1] ? null : r)}
+		/>
+	</div>
+
 	{#if section}
 		<aside class="panel xsec" aria-label="Cross-section chart">
 			<CrossSection
@@ -441,9 +500,12 @@
 	main {
 		position: fixed;
 		inset: 0;
-		--xsec-h: 23rem;
+		--xsec-h: 21rem;
+		--dock-h: 7.6rem;
 		--edge: 0.75rem;
 		--rail-w: 21rem;
+		/* Room on the right of the timeline for the map's zoom/tilt buttons. */
+		--controls-w: 3.4rem;
 	}
 
 	.panel {
@@ -458,7 +520,7 @@
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		scrollbar-width: thin;
-		scrollbar-color: rgb(160 195 225 / 0.25) transparent;
+		scrollbar-color: rgb(255 255 255 / 0.25) transparent;
 	}
 
 	/* The rail: one quiet column of controls, grouped by hairlines rather than boxes. */
@@ -484,36 +546,61 @@
 		inline-size: min(20rem, calc(100vw - 2 * var(--edge)));
 	}
 
-	/* Cross-section dock along the bottom. --xsec-h is reused to keep other panels clear of it. */
-	.xsec {
+	/* Timeline dock along the bottom, between the rail and the map controls. */
+	.dock {
 		inset-block-end: max(var(--edge), env(safe-area-inset-bottom, 0px));
+		inset-inline-start: calc(var(--rail-w) + 2 * var(--edge));
+		inset-inline-end: calc(var(--controls-w) + 2 * var(--edge));
+		block-size: var(--dock-h);
+		padding: 0.7rem 0.95rem 0.55rem;
+		overflow: visible;
+	}
+
+	/* Cross-section chart sits above the timeline. */
+	.xsec {
+		inset-block-end: calc(var(--dock-h) + 2 * var(--edge));
 		inset-inline-start: calc(var(--rail-w) + 2 * var(--edge));
 		inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
 		max-block-size: var(--xsec-h);
 		padding-block: 0.85rem;
 	}
+	.detail {
+		max-block-size: calc(100dvh - var(--dock-h) - 3 * var(--edge));
+	}
 	.has-section .detail {
-		max-block-size: calc(100dvh - var(--xsec-h) - 3 * var(--edge));
+		max-block-size: calc(100dvh - var(--xsec-h) - var(--dock-h) - 4 * var(--edge));
 	}
 
-	/* Medium screens: the chart spans the full width, the rail stops above it. */
+	/* Medium screens: timeline and chart span the full width; the rail stops above them. */
 	@media (max-width: 60rem) {
+		.dock,
 		.xsec {
 			inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
 		}
+		.rail {
+			max-block-size: calc(100dvh - var(--dock-h) - 3 * var(--edge));
+		}
 		.has-section .rail {
-			max-block-size: calc(100dvh - var(--xsec-h) - 3 * var(--edge));
+			max-block-size: calc(100dvh - var(--xsec-h) - var(--dock-h) - 4 * var(--edge));
 		}
 	}
 
 	/* Phones: the rail becomes a compact top sheet, details a bottom sheet. */
 	@media (max-width: 40rem) {
+		main {
+			--edge: 0.5rem;
+			--xsec-h: 17rem;
+		}
 		.rail {
-			max-block-size: 46dvh;
+			max-block-size: 40dvh;
 			inline-size: auto;
 			inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
 			padding: 0.9rem 0.95rem;
 			gap: 0.85rem;
+		}
+		/* The timeline spans the width; the map's zoom buttons give way (pinch zooms). */
+		.dock {
+			inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
 		}
 		/* A top sheet has little room: keep the controls, drop the secondary notes. */
 		h1 {
@@ -537,14 +624,15 @@
 		}
 		.detail {
 			inset-block-start: auto;
-			inset-block-end: max(var(--edge), env(safe-area-inset-bottom, 0px));
+			inset-block-end: calc(var(--dock-h) + 2 * var(--edge));
 			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
 			inline-size: auto;
+			max-block-size: 40dvh;
 		}
 		/* With a cross-section open, details sit on top of the chart. */
 		.has-section .detail {
-			inset-block-end: calc(var(--xsec-h) + 2 * var(--edge));
-			max-block-size: 40dvh;
+			inset-block-end: calc(var(--xsec-h) + var(--dock-h) + 3 * var(--edge));
+			max-block-size: 30dvh;
 		}
 	}
 
@@ -630,7 +718,7 @@
 	}
 	.views label:has(input:checked) {
 		background: var(--raised);
-		box-shadow: inset 0 0 0 1px rgb(124 196 228 / 0.55);
+		box-shadow: inset 0 0 0 1px rgb(228 225 216 / 0.55);
 	}
 	.views label:has(input:focus-visible) {
 		outline: 2px solid var(--accent);
@@ -638,7 +726,7 @@
 	}
 	@media (hover: hover) {
 		.views label:hover:not(:has(input:checked)) {
-			background: rgb(160 195 225 / 0.11);
+			background: rgb(255 255 255 / 0.11);
 		}
 	}
 	.views input,
@@ -655,17 +743,17 @@
 		overflow: visible;
 	}
 	.view-icon .plane {
-		fill: rgb(160 195 225 / 0.12);
-		stroke: rgb(160 195 225 / 0.55);
+		fill: rgb(255 255 255 / 0.12);
+		stroke: rgb(255 255 255 / 0.55);
 		stroke-width: 1;
 	}
 	.view-icon .drop {
-		stroke: rgb(160 195 225 / 0.4);
+		stroke: rgb(255 255 255 / 0.4);
 		stroke-width: 1;
 		stroke-dasharray: 1.5 1.5;
 	}
 	.view-icon .quake {
-		fill: #ed8725;
+		fill: #fc69ab;
 	}
 	.views label:not(:has(input:checked)) .view-icon {
 		opacity: 0.6;
@@ -772,7 +860,7 @@
 		transition: translate 150ms ease;
 	}
 	.switch input:checked + .track {
-		background: rgb(124 196 228 / 0.35);
+		background: rgb(228 225 216 / 0.35);
 	}
 	.switch input:checked + .track::after {
 		translate: 0.9rem 0;
@@ -808,9 +896,9 @@
 		cursor: pointer;
 	}
 	.chip[aria-pressed='true'] {
-		background: rgb(124 196 228 / 0.16);
+		background: rgb(228 225 216 / 0.16);
 		color: var(--ink);
-		border-color: rgb(124 196 228 / 0.6);
+		border-color: rgb(228 225 216 / 0.6);
 	}
 	@media (hover: hover) {
 		.chip:hover {

@@ -97,7 +97,8 @@ Catalogues contain mistakes and placeholders, and this site shows them as publis
 | [`src/lib/map/style.ts`](src/lib/map/style.ts)                                             | The basemap: bathymetry and relief, labels, the dimmed frame.               |
 | [`src/lib/map/QuakeMap.svelte`](src/lib/map/QuakeMap.svelte)                               | deck.gl layers: quakes, faults, depth planes; the underground camera.       |
 | [`scripts/build-geology.ts`](scripts/build-geology.ts)                                     | Clips GEM's world fault database to `static/geology/faults.json`.           |
-| [`src/lib/ui/Filters.svelte`](src/lib/ui/Filters.svelte)                                   | Magnitude and depth filters, which double as the legend.                    |
+| [`src/lib/ui/Filters.svelte`](src/lib/ui/Filters.svelte)                                   | Magnitude and depth sliders, which double as the legend.                    |
+| [`src/lib/ui/Timeline.svelte`](src/lib/ui/Timeline.svelte)                                 | Time histogram, range slider and playback.                                  |
 | [`src/lib/quakes/section.ts`](src/lib/quakes/section.ts)                                   | Cross-section maths and the three preset profiles.                          |
 | [`src/lib/ui/CrossSection.svelte`](src/lib/ui/CrossSection.svelte)                         | The side-view chart, with hover and a table view.                           |
 | [`src/routes/+page.svelte`](src/routes/+page.svelte)                                       | Controls, stats, data loading and refresh.                                  |
@@ -106,9 +107,13 @@ Catalogues contain mistakes and placeholders, and this site shows them as publis
 
 **Depth classes.** Seismologists group quakes as _shallow_ (0–70 km), _intermediate_ (70–300 km) and _deep_ (300+ km). Shallow quakes do most of the damage. Intermediate and deep quakes trace a tectonic plate sinking under another (subduction). The Philippines has two subduction zones facing opposite ways: the Manila Trench to the west and the Philippine Trench to the east.
 
-**Showing depth.** deck.gl positions are `[longitude, latitude, z]` with `z` in metres. A quake 100 km deep gets `z = -100_000`. The underground view multiplies this by 2 so the slabs are easier to see; the page says so. deck.gl draws on its own canvas on top of the map (`interleaved: false`), which is why points below the surface stay visible. Reference planes at 70 and 300 km (the depth-class boundaries) and a floor at 650 km give the volume a scale. The camera looks north along the Philippine Trench, so the plate sinking westward under the islands is seen in profile; switch off **Shallow** to see it.
+**Showing depth.** deck.gl positions are `[longitude, latitude, z]` with `z` in metres. A quake 100 km deep gets `z = -100_000`. The underground view multiplies this by 2 so the slabs are easier to see; the page says so. deck.gl draws on its own canvas on top of the map (`interleaved: false`), which is why points below the surface stay visible. Reference planes at 70 and 300 km (the depth-class boundaries) and a floor at 650 km give the volume a scale. The camera looks north along the Philippine Trench, so the plate sinking westward under the islands is seen in profile; drag the depth slider past 70 km (or press **Intermediate**) to see it.
 
-**The basemap is a chart, not a road map.** [`style.ts`](src/lib/map/style.ts) builds the map from one elevation dataset that covers land _and_ seafloor ([Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) on AWS, free, no key). MapLibre's `color-relief` layer tints it by height and depth (the 10 km deep Philippine Trench is the darkest blue), and a `hillshade` layer adds relief. Vector tiles add only coastlines, borders, sea and island names and big cities. Everything outside the Philippines is dimmed in three steps, since a fill can't blur, behind a thin frame with degree ticks.
+**Time slider and playback.** The timeline shows a histogram of quakes over the loaded window; drag its two handles to pick any range inside it. **Play** sweeps a playhead across that range in about 30 seconds (0.5×–4×; Space also toggles). The map then shows only the quakes of a short window behind the playhead, fading as they age, and rings each new arrival. Time filtering runs on the GPU with deck.gl's `DataFilterExtension`: every quake gets a filter value (minutes since the window start), and moving the slider or the playhead only changes two numbers, so 45,000 points are never re-sent. The arrival rings come from a binary search in a time-sorted list, so each frame handles a few dozen quakes, not all of them.
+
+**Gentler map controls.** Mouse-wheel and trackpad zoom run at half MapLibre's default rate, and right-drag rotation is `linear` (the bearing follows the pointer's sideways movement) instead of the default `circular`, which spins like a wheel around the centre and reverses above and below it.
+
+**The basemap is a chart, not a road map.** [`style.ts`](src/lib/map/style.ts) builds the map from one elevation dataset that covers land _and_ seafloor ([Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) on AWS, free, no key). MapLibre's `color-relief` layer tints it in graphite greys by height and depth (the 10 km deep Philippine Trench is the darkest), and a `hillshade` layer adds relief. Vector tiles add only coastlines, borders, sea and island names and big cities. Everything outside the Philippines is dimmed in three steps, since a fill can't blur, behind a thin frame with degree ticks.
 
 **Faults and trenches.** From the [GEM Global Active Faults Database](https://github.com/GEMScienceTools/gem-global-active-faults), which includes a Philippine fault catalogue. `bun scripts/build-geology.ts` downloads the 10 MB world file once and writes the ~80 KB Philippine part to `static/geology/faults.json`. Trench labels are snapped to the nearest real trench line and dropped if none is close. GEM has lines for the Manila and Philippine trenches, so only those two are labelled.
 
@@ -128,11 +133,11 @@ Use **1 year** or **All** for these; 30 days is too sparse to show the slab. The
 
 **Drawing 45,000 points.** Three tricks keep it smooth:
 
-- Markers shrink slightly and lose their outlines when thousands are shown, and the strongest quakes are drawn on top.
+- Markers are small (an M7 is about 2.4× the width of an M1), lose their outlines and turn translucent when hundreds are shown, so dense clusters read as glowing density instead of solid patches. The strongest quakes are drawn on top. Markers grow gently once you zoom in past the whole-country view.
 - Hover highlights are a separate one-point deck.gl layer. Highlighting inside the main layer would recompute colours for every quake (about 200 ms per hover).
 - The cross-section chart draws its dots on a `<canvas>` and keeps SVG only for axes and labels. With 7,000+ SVG circles, switching presets took 2.5–4 s; with canvas it takes about 80 ms.
 
-**Colour.** Quakes are coloured by **magnitude** in five classes (under 3, 3–4, 4–5, 5–6, 6+). The classes are ordered, so they use one hue, orange, getting lighter toward the strongest: on a dark map the biggest shaking is the brightest. Size grows only a little with magnitude, so big quakes no longer cover their neighbours. The ramp was generated in OKLCH and checked for contrast against both the ocean and the highest land tints. Depth classes use the opposite temperature (cool blues, darker with depth) and appear only in the filters and charts, so the two scales are never confused. The interface itself stays cool and quiet, so the quakes are the only warm colour on screen.
+**Colour.** Quakes are coloured by **magnitude** in five classes (under 3, 3–4, 4–5, 5–6, 6+), from violet through magenta and pink to pale yellow. Lightness rises with magnitude, so on the dark map the biggest shaking is the brightest. The ramp was generated in OKLCH and checked for steady lightness steps and contrast against the sea, the coastal shelf and the highest land tint. The map and interface are near-neutral graphite, and the depth classes are plain greys (darker with depth), so magnitude is the only colour on screen. The magnitude slider's track is the colour key itself.
 
 **Svelte 5 performance.** The quake list uses `$state.raw`. The array is replaced on each refresh rather than edited, so Svelte doesn't need to wrap every row in a reactive proxy. The map and deck.gl objects are kept outside reactive state entirely.
 
@@ -178,7 +183,7 @@ To use **Cloudflare Pages** for the site instead, replace the `main` and `assets
 2. ~~Tilted 3D depth view; cross-section tool with presets across the Manila Trench, Philippine Trench and Moro Gulf~~
 3. ~~Scheduled job → Cloudflare D1 (SQLite) → decade history files; USGS history since 1901, merged with EMSC~~
 4. Chart-style basemap with bathymetry and relief, magnitude colours, underground view with depth planes, GEM active faults and trenches (done); USGS Slab2 plate surfaces (to do)
-5. Time slider and replays of past sequences
+5. ~~Time slider and playback~~ (done); next: replays of notable sequences with captions
 
 ## Credits
 

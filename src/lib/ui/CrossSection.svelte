@@ -100,7 +100,7 @@
 		const ctx = dotsCanvas && prepare(dotsCanvas, w);
 		if (!ctx) return;
 		ctx.lineWidth = 1;
-		ctx.strokeStyle = '#0a1420'; // surface ring, so overlapping dots stay separable
+		ctx.strokeStyle = '#0e0f12'; // surface ring, so overlapping dots stay separable
 		for (const p of order) {
 			ctx.beginPath();
 			ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag), 0, Math.PI * 2);
@@ -408,7 +408,7 @@
 		cursor: pointer;
 	}
 	.grid {
-		stroke: rgb(160 195 225 / 0.08);
+		stroke: rgb(255 255 255 / 0.08);
 		stroke-width: 1;
 	}
 	.tick {
@@ -417,7 +417,7 @@
 		font-variant-numeric: tabular-nums;
 	}
 	.band {
-		stroke: rgb(160 195 225 / 0.3);
+		stroke: rgb(255 255 255 / 0.3);
 		stroke-dasharray: 6 4;
 	}
 	.bandlabel {
@@ -425,7 +425,7 @@
 		font-size: 10.5px;
 	}
 	.end {
-		stroke: rgb(124 196 228 / 0.5);
+		stroke: rgb(228 225 216 / 0.5);
 		stroke-dasharray: 2 3;
 	}
 	.endlabel {
@@ -439,7 +439,7 @@
 		padding: 0.35rem 0.55rem;
 		border-radius: 6px;
 		border: 1px solid var(--line);
-		background: rgb(10 20 32 / 0.95);
+		background: rgb(14 15 18 / 0.95);
 		font-size: 0.8rem;
 		line-height: 1.35;
 		white-space: nowrap;
