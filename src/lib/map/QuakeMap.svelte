@@ -439,5 +439,8 @@
 		position: absolute;
 		inset: 0;
 		background: #0c0c0c;
+		/* deck.gl draws into MapLibre's control container (z-index 2). Without its own
+		   stacking context, that would put the quake dots above the page's panels. */
+		isolation: isolate;
 	}
 </style>
