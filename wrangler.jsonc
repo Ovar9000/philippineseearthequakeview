@@ -12,13 +12,13 @@
 	"preview_urls": true,
 	// The earthquake catalogue. The site only reads it; the ingest Worker
 	// (wrangler.ingest.jsonc) writes to it. Both must point at the same database.
-	// Local dev ignores database_id. Before deploying, run `bunx wrangler d1 create quake-atlas`
-	// and paste the id it prints here and in wrangler.ingest.jsonc.
+	// Local dev ignores database_id and uses a local SQLite file. The id below came from
+	// `bunx wrangler d1 create quake-atlas --location apac`; wrangler.ingest.jsonc uses the same one.
 	"d1_databases": [
 		{
 			"binding": "DB",
 			"database_name": "quake-atlas",
-			"database_id": "00000000-0000-0000-0000-000000000000",
+			"database_id": "542c4379-35d4-4290-99e2-4afb807cbd3f",
 			"migrations_dir": "migrations"
 		}
 	]

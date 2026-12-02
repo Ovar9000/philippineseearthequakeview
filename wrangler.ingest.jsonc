@@ -15,7 +15,7 @@
 		{
 			"binding": "DB",
 			"database_name": "quake-atlas",
-			"database_id": "00000000-0000-0000-0000-000000000000",
+			"database_id": "542c4379-35d4-4290-99e2-4afb807cbd3f",
 			"migrations_dir": "migrations"
 		}
 	],
