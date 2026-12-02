@@ -3,12 +3,12 @@
  * Shared by the server (EMSC query) and the client (map, legend).
  */
 
-/** Query/display box: Batanes to the Celebes Sea, Palawan to the Philippine Trench. */
+/** Query/display box: Batanes to the Celebes Sea, Palawan to just past the Philippine Trench. */
 export const PH_BOUNDS = {
 	minLat: 4,
 	maxLat: 21.5,
 	minLon: 116,
-	maxLon: 127.5
+	maxLon: 128.5
 } as const;
 
 /** [[west, south], [east, north]] for MapLibre fitBounds. */

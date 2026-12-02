@@ -2,14 +2,24 @@
 	import QuakeMap from '#lib/map/QuakeMap.svelte';
 	import Legend from '#lib/ui/Legend.svelte';
 	import QuakeDetail from '#lib/ui/QuakeDetail.svelte';
+	import CrossSection from '#lib/ui/CrossSection.svelte';
 	import { formatRelative } from '#lib/quakes/format.js';
+	import {
+		CUSTOM_HALF_WIDTH_KM,
+		projectOntoSection,
+		SECTION_PRESETS,
+		type LonLat,
+		type Section
+	} from '#lib/quakes/section.js';
 	import type { MapView, Quake, QuakeFeed, TimeWindow } from '#lib/quakes/types.js';
 
-	const REFRESH_MS = 60_000;
+	/** A year of data barely changes minute to minute, so refresh it less often. */
+	const refreshMs = (d: TimeWindow) => (d > 30 ? 15 * 60_000 : 60_000);
 	const WINDOWS: { days: TimeWindow; label: string }[] = [
 		{ days: 1, label: '24 h' },
 		{ days: 7, label: '7 days' },
-		{ days: 30, label: '30 days' }
+		{ days: 30, label: '30 days' },
+		{ days: 365, label: '1 year' }
 	];
 	const VIEWS: { value: MapView; label: string }[] = [
 		{ value: 'map', label: 'Map' },
@@ -39,6 +49,44 @@
 		visible.reduce<Quake | undefined>((a, q) => (!a || q.depth > a.depth ? q : a), undefined)
 	);
 
+	// Cross-section state: a preset id, or 'custom' for a line the user drew.
+	let sectionId = $state<string | null>(null);
+	let customSection = $state<Section | null>(null);
+	let drawing = $state(false);
+	let hoveredId = $state<string | null>(null);
+
+	const section = $derived(
+		sectionId === 'custom'
+			? customSection
+			: (SECTION_PRESETS.find((s) => s.id === sectionId) ?? null)
+	);
+	const sectionPoints = $derived(section ? projectOntoSection(visible, section) : []);
+	const inSection = $derived(section ? new Set(sectionPoints.map((p) => p.quake.id)) : null);
+
+	function toggleSection(id: string) {
+		drawing = false;
+		sectionId = sectionId === id ? null : id;
+	}
+
+	function startDrawing() {
+		sectionId = null;
+		drawing = true;
+	}
+
+	function finishDrawing(a: LonLat, b: LonLat) {
+		drawing = false;
+		customSection = {
+			id: 'custom',
+			name: 'Your line',
+			description:
+				'A slice you drew. Try a line across a trench, at right angles to it, to see the sinking plate.',
+			a,
+			b,
+			halfWidthKm: CUSTOM_HALF_WIDTH_KM
+		};
+		sectionId = 'custom';
+	}
+
 	let controller: AbortController | undefined;
 
 	async function load(d: TimeWindow) {
@@ -64,13 +112,14 @@
 		status = 'loading';
 		load(d);
 
+		const every = refreshMs(d);
 		const timer = setInterval(() => {
 			now = Date.now();
 			if (document.visibilityState === 'visible') load(d);
-		}, REFRESH_MS);
+		}, every);
 
 		const onVisible = () => {
-			if (document.visibilityState === 'visible' && Date.now() - generated > REFRESH_MS) load(d);
+			if (document.visibilityState === 'visible' && Date.now() - generated > every) load(d);
 		};
 		document.addEventListener('visibilitychange', onVisible);
 
@@ -86,7 +135,13 @@
 		selectedId = q.id;
 		mapRef?.focus(q);
 	}
+
+	function onkeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape' && drawing) drawing = false;
+	}
 </script>
+
+<svelte:window {onkeydown} />
 
 <svelte:head>
 	<title>Philippine Earthquake Atlas</title>
@@ -96,13 +151,18 @@
 	/>
 </svelte:head>
 
-<main>
+<main class:has-section={!!section}>
 	<QuakeMap
 		bind:this={mapRef}
 		quakes={visible}
 		{view}
 		{selectedId}
+		{hoveredId}
+		{section}
+		{inSection}
+		{drawing}
 		onselect={(id) => (selectedId = id)}
+		ondraw={finishDrawing}
 	/>
 
 	<aside class="panel controls" aria-label="Earthquake filters and legend">
@@ -128,6 +188,7 @@
 						{deepest.depth.toFixed(0)} km
 					</button>
 				{/if}
+				{#if status === 'loading'}<span class="updating"> · updating…</span>{/if}
 			{/if}
 		</p>
 
@@ -168,6 +229,33 @@
 			</p>
 		{/if}
 
+		<div class="sections" role="group" aria-labelledby="sections-label">
+			<p id="sections-label" class="label">Cross-section</p>
+			<div class="section-buttons">
+				{#each SECTION_PRESETS as s (s.id)}
+					<button
+						type="button"
+						class="chip"
+						aria-pressed={sectionId === s.id}
+						onclick={() => toggleSection(s.id)}
+					>
+						{s.name}
+					</button>
+				{/each}
+				<button
+					type="button"
+					class="chip"
+					aria-pressed={drawing || sectionId === 'custom'}
+					onclick={() => (drawing ? (drawing = false) : startDrawing())}
+				>
+					{drawing ? 'Cancel drawing' : 'Draw your own'}
+				</button>
+			</div>
+			{#if drawing}
+				<p class="hint" role="status">Click two points on the map: A, then B. Esc cancels.</p>
+			{/if}
+		</div>
+
 		<details open>
 			<summary>Legend</summary>
 			<Legend quakes={visible} />
@@ -177,7 +265,10 @@
 			{#if status === 'error'}
 				<p class="warn" role="status">Couldn't refresh. Showing the last data we had.</p>
 			{:else if generated}
-				<p>Updated {formatRelative(generated, now)} · refreshes every minute</p>
+				<p>
+					Updated {formatRelative(generated, now)} · refreshes every
+					{days > 30 ? '15 minutes' : 'minute'}
+				</p>
 			{/if}
 			<p>
 				Data: <a href="https://www.phivolcs.dost.gov.ph/" target="_blank" rel="noopener noreferrer">
@@ -189,6 +280,22 @@
 			</p>
 		</footer>
 	</aside>
+
+	{#if section}
+		<aside class="panel xsec" aria-label="Cross-section chart">
+			<CrossSection
+				{section}
+				points={sectionPoints}
+				{selectedId}
+				{hoveredId}
+				canWiden={days !== 365}
+				onhover={(id) => (hoveredId = id)}
+				onselect={(id) => (selectedId = id)}
+				onwiden={() => (days = 365)}
+				onclose={() => (sectionId = null)}
+			/>
+		</aside>
+	{/if}
 
 	{#if selected}
 		<aside class="panel detail" aria-label="Earthquake details">
@@ -226,21 +333,55 @@
 	}
 
 	.detail {
+		z-index: 2; /* above the other panels when they overlap on small screens */
 		inset-block-start: max(0.75rem, env(safe-area-inset-top, 0px));
 		inset-inline-end: max(0.75rem, env(safe-area-inset-right, 0px));
 		inline-size: min(20rem, calc(100vw - 1.5rem));
+	}
+
+	/* Cross-section dock along the bottom. --xsec-h is reused to keep other panels clear of it. */
+	main {
+		--xsec-h: 23rem;
+		--edge: 0.75rem;
+	}
+	.xsec {
+		inset-block-end: max(var(--edge), env(safe-area-inset-bottom, 0px));
+		inset-inline-start: calc(22rem + 2 * var(--edge));
+		inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
+		max-block-size: var(--xsec-h);
+		padding-block: 0.8rem;
+	}
+	.has-section .detail {
+		max-block-size: calc(100dvh - var(--xsec-h) - 3 * var(--edge));
+	}
+
+	/* Medium screens: the chart spans the full width, the controls stop above it. */
+	@media (max-width: 60rem) {
+		.xsec {
+			inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
+		}
+		.has-section .controls {
+			max-block-size: calc(100dvh - var(--xsec-h) - 3 * var(--edge));
+		}
 	}
 
 	/* Phones: controls become a compact top sheet, details a bottom sheet. */
 	@media (max-width: 40rem) {
 		.controls {
 			max-block-size: 55dvh;
+			inline-size: auto;
+			inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
 		}
 		.detail {
 			inset-block-start: auto;
-			inset-block-end: max(0.75rem, env(safe-area-inset-bottom, 0px));
-			inset-inline: max(0.75rem, env(safe-area-inset-left, 0px));
+			inset-block-end: max(var(--edge), env(safe-area-inset-bottom, 0px));
+			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
 			inline-size: auto;
+		}
+		/* With a cross-section open, details sit on top of the chart. */
+		.has-section .detail {
+			inset-block-end: calc(var(--xsec-h) + 2 * var(--edge));
+			max-block-size: 40dvh;
 		}
 	}
 
@@ -347,6 +488,47 @@
 	input[type='range']:focus-visible {
 		outline: 2px solid var(--accent);
 		outline-offset: 2px;
+	}
+
+	.updating {
+		color: var(--ink-muted);
+	}
+
+	.sections {
+		display: grid;
+		gap: 0.4rem;
+	}
+	.label {
+		margin: 0;
+		font-size: 0.8rem;
+		color: var(--ink-muted);
+	}
+	.section-buttons {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.35rem;
+	}
+	.chip {
+		min-block-size: var(--target-size);
+		padding: 0.3rem 0.7rem;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		background: transparent;
+		color: var(--ink-secondary);
+		font: inherit;
+		font-size: 0.85rem;
+		cursor: pointer;
+	}
+	.chip[aria-pressed='true'] {
+		background: var(--raised);
+		color: var(--ink);
+		border-color: var(--ink-muted);
+	}
+	@media (hover: hover) {
+		.chip:hover {
+			color: var(--ink);
+			border-color: var(--ink-muted);
+		}
 	}
 
 	.hint {

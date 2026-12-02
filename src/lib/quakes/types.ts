@@ -25,6 +25,6 @@ export interface QuakeFeed {
 	quakes: Quake[];
 }
 
-export type TimeWindow = 1 | 7 | 30;
+export type TimeWindow = 1 | 7 | 30 | 365;
 
 export type MapView = 'map' | 'depth';

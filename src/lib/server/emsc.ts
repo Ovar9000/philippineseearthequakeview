@@ -27,11 +27,18 @@ const DAY_MS = 86_400_000;
 
 /** Per-isolate cache so a burst of visitors produces one upstream request. */
 const cache = new Map<number, { at: number; quakes: Quake[] }>();
-const CACHE_MS = 60_000;
+
+/**
+ * How long a result stays fresh. Short windows change minute to minute; a year of
+ * data barely changes and takes EMSC ~10 s to produce, so keep it longer.
+ */
+export function cacheSeconds(days: number): number {
+	return days > 30 ? 900 : 60;
+}
 
 export async function fetchPhilippineQuakes(days: number, fetchFn: typeof fetch = fetch) {
 	const hit = cache.get(days);
-	if (hit && Date.now() - hit.at < CACHE_MS) return hit.quakes;
+	if (hit && Date.now() - hit.at < cacheSeconds(days) * 1000) return hit.quakes;
 
 	const params = new URLSearchParams({
 		minlat: String(PH_BOUNDS.minLat),
@@ -46,7 +53,7 @@ export async function fetchPhilippineQuakes(days: number, fetchFn: typeof fetch 
 
 	const res = await fetchFn(`${EMSC_QUERY}?${params}`, {
 		headers: { accept: 'application/json' },
-		signal: AbortSignal.timeout(15_000)
+		signal: AbortSignal.timeout(30_000)
 	});
 	// FDSN returns 204 No Content when nothing matches.
 	if (res.status === 204) return remember(days, []);
