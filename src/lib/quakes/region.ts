@@ -69,7 +69,17 @@ export function magRadius(mag: number): number {
 	return 2 + 0.4 * m * m;
 }
 
-/** Agency codes seen in the EMSC feed for this region. */
+/**
+ * Shrink markers when many quakes are shown at once, so 45,000 dots don't bury the map.
+ * The legend uses the same factor, so its size key stays accurate.
+ */
+export function densityScale(count: number): number {
+	if (count > 20000) return 0.45;
+	if (count > 5000) return 0.65;
+	return 1;
+}
+
+/** Agency codes seen in the EMSC and USGS feeds for this region. */
 const AGENCIES: Record<string, string> = {
 	PIVS: 'PHIVOLCS',
 	NEIC: 'USGS NEIC',
@@ -77,14 +87,22 @@ const AGENCIES: Record<string, string> = {
 	BMKG: 'BMKG (Indonesia)',
 	GFZ: 'GFZ Potsdam',
 	MMD: 'MetMalaysia',
-	GSRAS: 'GS RAS'
+	GSRAS: 'GS RAS',
+	// USGS network codes
+	us: 'USGS',
+	iscgem: 'ISC-GEM (historical catalogue)',
+	iscgemsup: 'ISC-GEM (historical catalogue)'
 };
 
 export function agencyName(code: string): string {
 	return AGENCIES[code] ?? code;
 }
 
-/** "MINDANAO, PHILIPPINES" -> "Mindanao, Philippines" */
+/**
+ * EMSC names are all caps: "MINDANAO, PHILIPPINES" -> "Mindanao, Philippines".
+ * USGS names are already mixed case ("12 km SE of Tandag, Philippines"), so leave those.
+ */
 export function prettyRegion(region: string): string {
+	if (region !== region.toUpperCase()) return region;
 	return region.toLowerCase().replace(/\b([a-z])/g, (c) => c.toUpperCase());
 }

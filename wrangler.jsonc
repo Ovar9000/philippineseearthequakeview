@@ -1,6 +1,6 @@
 {
 	"$schema": "./node_modules/wrangler/config-schema.json",
-	"name": "3d-simulation-philippines",
+	"name": "philippine-earthquake-atlas",
 	"compatibility_date": "2026-12-02",
 	"compatibility_flags": ["nodejs_als"],
 	"main": ".svelte-kit/cloudflare/_worker.js",
@@ -9,5 +9,17 @@
 		"directory": ".svelte-kit/cloudflare"
 	},
 	"workers_dev": true,
-	"preview_urls": true
+	"preview_urls": true,
+	// The earthquake catalogue. The site only reads it; the ingest Worker
+	// (wrangler.ingest.jsonc) writes to it. Both must point at the same database.
+	// Local dev ignores database_id. Before deploying, run `bunx wrangler d1 create quake-atlas`
+	// and paste the id it prints here and in wrangler.ingest.jsonc.
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "quake-atlas",
+			"database_id": "00000000-0000-0000-0000-000000000000",
+			"migrations_dir": "migrations"
+		}
+	]
 }

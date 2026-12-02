@@ -11,15 +11,19 @@
 		type LonLat,
 		type Section
 	} from '#lib/quakes/section.js';
+	import { fromColumns } from '#lib/quakes/columns.js';
+	import { currentDecade, decadesNewestFirst } from '#lib/quakes/history.js';
 	import type { MapView, Quake, QuakeFeed, TimeWindow } from '#lib/quakes/types.js';
 
-	/** A year of data barely changes minute to minute, so refresh it less often. */
-	const refreshMs = (d: TimeWindow) => (d > 30 ? 15 * 60_000 : 60_000);
+	/** Short windows refresh every minute; a year or the full history barely changes. */
+	const isLongWindow = (d: TimeWindow) => d === 'all' || d > 30;
+	const refreshMs = (d: TimeWindow) => (isLongWindow(d) ? 15 * 60_000 : 60_000);
 	const WINDOWS: { days: TimeWindow; label: string }[] = [
 		{ days: 1, label: '24 h' },
 		{ days: 7, label: '7 days' },
 		{ days: 30, label: '30 days' },
-		{ days: 365, label: '1 year' }
+		{ days: 365, label: '1 year' },
+		{ days: 'all', label: 'All' }
 	];
 	const VIEWS: { value: MapView; label: string }[] = [
 		{ value: 'map', label: 'Map' },
@@ -88,25 +92,68 @@
 	}
 
 	let controller: AbortController | undefined;
+	let origin = $state<QuakeFeed['origin'] | null>(null);
+	let errorMessage = $state('');
+	/** While loading full history: how many decades have arrived. */
+	let progress = $state<{ done: number; total: number } | null>(null);
+	/** Full history, one entry per decade, so a refresh only re-fetches the current decade. */
+	let decades = new Map<number, Quake[]>();
 
-	async function load(d: TimeWindow) {
+	async function getFeed(url: string, signal: AbortSignal): Promise<QuakeFeed> {
+		const res = await fetch(url, { signal });
+		if (!res.ok) {
+			const body = (await res.json().catch(() => null)) as {
+				message?: string;
+				error?: string;
+			} | null;
+			throw new Error(body?.message ?? body?.error ?? `Request failed (${res.status})`);
+		}
+		return res.json();
+	}
+
+	const flattenDecades = () => [...decades.values()].flat();
+
+	async function load(d: TimeWindow, refresh = false) {
 		controller?.abort();
 		controller = new AbortController();
+		const { signal } = controller;
 		try {
-			const res = await fetch(`/api/quakes?days=${d}`, { signal: controller.signal });
-			if (!res.ok) throw new Error(String(res.status));
-			const feed = (await res.json()) as QuakeFeed;
-			quakes = feed.quakes;
-			generated = feed.generated;
+			if (d === 'all') {
+				// Full history: one cacheable request per decade, newest first, shown as each arrives.
+				const wanted = refresh ? [currentDecade()] : decadesNewestFirst();
+				if (!refresh) {
+					decades = new Map();
+					progress = { done: 0, total: wanted.length };
+				}
+				await Promise.all(
+					wanted.map(async (decade) => {
+						const feed = await getFeed(`/api/history/${decade}`, signal);
+						decades.set(decade, fromColumns(feed.columns));
+						quakes = flattenDecades();
+						generated = feed.generated;
+						origin = feed.origin;
+						if (progress) progress = { ...progress, done: progress.done + 1 };
+					})
+				);
+				progress = null;
+			} else {
+				const feed = await getFeed(`/api/quakes?days=${d}`, signal);
+				quakes = fromColumns(feed.columns);
+				generated = feed.generated;
+				origin = feed.origin;
+			}
 			status = 'ok';
+			errorMessage = '';
 		} catch (err) {
 			if ((err as Error).name === 'AbortError') return;
-			// Keep showing the last good data; just flag that refresh failed.
+			// Keep showing the last good data; just flag that loading failed.
 			status = 'error';
+			errorMessage = (err as Error).message;
+			progress = null;
 		}
 	}
 
-	// Load when the time window changes, then refresh every minute while the tab is visible.
+	// Load when the time window changes, then refresh while the tab is visible.
 	$effect(() => {
 		const d = days;
 		status = 'loading';
@@ -115,11 +162,11 @@
 		const every = refreshMs(d);
 		const timer = setInterval(() => {
 			now = Date.now();
-			if (document.visibilityState === 'visible') load(d);
+			if (document.visibilityState === 'visible') load(d, true);
 		}, every);
 
 		const onVisible = () => {
-			if (document.visibilityState === 'visible' && Date.now() - generated > every) load(d);
+			if (document.visibilityState === 'visible' && Date.now() - generated > every) load(d, true);
 		};
 		document.addEventListener('visibilitychange', onVisible);
 
@@ -188,24 +235,36 @@
 						{deepest.depth.toFixed(0)} km
 					</button>
 				{/if}
-				{#if status === 'loading'}<span class="updating"> · updating…</span>{/if}
+				{#if progress}
+					<span class="updating">
+						· loading history, {progress.done} of {progress.total} decades…
+					</span>
+				{:else if status === 'loading'}
+					<span class="updating"> · updating…</span>
+				{/if}
 			{/if}
 		</p>
 
 		<fieldset class="segmented">
 			<legend>Time window</legend>
-			{#each WINDOWS as w (w.days)}
-				<label>
-					<input type="radio" name="window" value={w.days} bind:group={days} />{w.label}
-				</label>
-			{/each}
+			<div class="options">
+				{#each WINDOWS as w (w.days)}
+					<label>
+						<input type="radio" name="window" value={w.days} bind:group={days} />{w.label}
+					</label>
+				{/each}
+			</div>
 		</fieldset>
 
 		<fieldset class="segmented">
 			<legend>View</legend>
-			{#each VIEWS as v (v.value)}
-				<label><input type="radio" name="view" value={v.value} bind:group={view} />{v.label}</label>
-			{/each}
+			<div class="options">
+				{#each VIEWS as v (v.value)}
+					<label>
+						<input type="radio" name="view" value={v.value} bind:group={view} />{v.label}
+					</label>
+				{/each}
+			</div>
 		</fieldset>
 
 		<div class="field">
@@ -263,11 +322,17 @@
 
 		<footer>
 			{#if status === 'error'}
-				<p class="warn" role="status">Couldn't refresh. Showing the last data we had.</p>
+				<p class="warn" role="status">
+					{errorMessage || "Couldn't load earthquakes."}
+					{#if quakes.length > 0}Showing the last data we had.{/if}
+				</p>
 			{:else if generated}
 				<p>
 					Updated {formatRelative(generated, now)} · refreshes every
-					{days > 30 ? '15 minutes' : 'minute'}
+					{isLongWindow(days) ? '15 minutes' : 'minute'}
+					{#if origin === 'emsc'}
+						· live from EMSC (no database set up)
+					{/if}
 				</p>
 			{/if}
 			<p>
@@ -275,8 +340,10 @@
 					PHIVOLCS
 				</a>
 				and other agencies via
-				<a href="https://www.seismicportal.eu/" target="_blank" rel="noopener noreferrer">EMSC</a>.
-				Not an official warning service.
+				<a href="https://www.seismicportal.eu/" target="_blank" rel="noopener noreferrer">EMSC</a>,
+				and
+				<a href="https://earthquake.usgs.gov/" target="_blank" rel="noopener noreferrer">USGS</a>
+				(history since 1901). Not an official warning service.
 			</p>
 		</footer>
 	</aside>
@@ -288,10 +355,14 @@
 				points={sectionPoints}
 				{selectedId}
 				{hoveredId}
-				canWiden={days !== 365}
+				widenLabel={days === 'all'
+					? null
+					: days === 365
+						? 'Show all years (since 1901)'
+						: 'Show 1 year for a fuller picture'}
 				onhover={(id) => (hoveredId = id)}
 				onselect={(id) => (selectedId = id)}
-				onwiden={() => (days = 365)}
+				onwiden={() => (days = days === 365 ? 'all' : 365)}
 				onclose={() => (sectionId = null)}
 			/>
 		</aside>
@@ -419,6 +490,16 @@
 		margin: 0;
 		padding: 0;
 		border: 0;
+		min-inline-size: 0;
+	}
+	.segmented legend {
+		padding: 0;
+		margin-block-end: 0.35rem;
+		font-size: 0.8rem;
+		color: var(--ink-muted);
+	}
+	/* The options sit in their own grid: a <legend> can't be a grid item of its fieldset. */
+	.segmented .options {
 		display: grid;
 		grid-auto-flow: column;
 		grid-auto-columns: 1fr;
@@ -427,18 +508,12 @@
 		border-radius: 9px;
 		background: var(--well);
 	}
-	.segmented legend {
-		float: left;
-		inline-size: 100%;
-		margin-block-end: 0.35rem;
-		font-size: 0.8rem;
-		color: var(--ink-muted);
-	}
 	.segmented label {
 		display: grid;
 		place-items: center;
 		min-block-size: var(--target-size);
-		padding-inline: 0.5rem;
+		padding-inline: 0.35rem;
+		white-space: nowrap;
 		border-radius: 7px;
 		font-size: 0.88rem;
 		color: var(--ink-secondary);

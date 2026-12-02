@@ -1,0 +1,23 @@
+{
+	// Scheduled Worker that keeps the earthquake catalogue (D1) up to date.
+	// Deploy with: bunx wrangler deploy -c wrangler.ingest.jsonc
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "philippine-earthquake-atlas-ingest",
+	"main": "src/worker/ingest.ts",
+	"compatibility_date": "2026-12-02",
+	"workers_dev": false,
+	"triggers": {
+		// Every 10 minutes. EMSC usually publishes a Philippine quake ~20 minutes after it happens.
+		"crons": ["*/10 * * * *"]
+	},
+	// Must match the site's binding in wrangler.jsonc (same database_id).
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "quake-atlas",
+			"database_id": "00000000-0000-0000-0000-000000000000",
+			"migrations_dir": "migrations"
+		}
+	],
+	"observability": { "enabled": true }
+}

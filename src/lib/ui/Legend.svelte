@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { DEPTH_BANDS, depthBand, magRadius } from '#lib/quakes/region.js';
+	import { DEPTH_BANDS, densityScale, depthBand, magRadius } from '#lib/quakes/region.js';
 	import type { Quake } from '#lib/quakes/types.js';
 
 	let { quakes }: { quakes: Quake[] } = $props();
@@ -31,7 +31,7 @@
 		{#each SIZES as m (m)}
 			<li>
 				<span class="dot-box" aria-hidden="true">
-					<span class="dot" style:--d="{magRadius(m) * 2}px"></span>
+					<span class="dot" style:--d="{magRadius(m) * densityScale(quakes.length) * 2}px"></span>
 				</span>
 				M{m}
 			</li>

@@ -17,7 +17,14 @@
 		"lint": "prettier --check .",
 		"format": "prettier --write .",
 		"gen": "wrangler types --include-main-module=false",
-		"test": "bun test"
+		"test": "bun test",
+		"db:migrate": "wrangler d1 migrations apply DB --local",
+		"db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+		"db:history": "bun scripts/import-history.ts",
+		"db:import": "wrangler d1 execute DB --local --file data/import.sql",
+		"db:import:remote": "wrangler d1 execute DB --remote --file data/import.sql",
+		"ingest:dev": "wrangler dev -c wrangler.ingest.jsonc --test-scheduled --port 8788",
+		"ingest:deploy": "wrangler deploy -c wrangler.ingest.jsonc"
 	},
 	"devDependencies": {
 		"@sveltejs/adapter-cloudflare": "^8.0.2",

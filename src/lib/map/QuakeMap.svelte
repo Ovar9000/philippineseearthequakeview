@@ -19,7 +19,14 @@
 	import type { Map as MlMap, MapMouseEvent } from 'maplibre-gl';
 	import type { MapboxOverlay } from '@deck.gl/mapbox';
 	import type { Layer, PickingInfo } from '@deck.gl/core';
-	import { depthBand, magRadius, PH_FIT, prettyRegion } from '#lib/quakes/region.js';
+	import {
+		DEPTH_BANDS,
+		densityScale,
+		depthBand,
+		magRadius,
+		PH_FIT,
+		prettyRegion
+	} from '#lib/quakes/region.js';
 	import { swathPolygon, type LonLat, type Section } from '#lib/quakes/section.js';
 	import type { MapView, Quake } from '#lib/quakes/types.js';
 
@@ -73,10 +80,14 @@
 	let drawStart = $state<LonLat | null>(null);
 	let drawCursor = $state<LonLat | null>(null);
 
-	// Sort once per data change (big quakes first so small ones stay visible on top).
-	// Keeping this array stable means deck.gl doesn't re-upload the points to the
-	// GPU on every pointer move while drawing.
-	const sorted = $derived([...quakes].sort((a, b) => b.mag - a.mag));
+	// Draw order, computed once per data change: shallow quakes first and deep ones on
+	// top (deep quakes are rarer and trace the sinking plates), and within each depth
+	// class big quakes first so small ones stay visible. Keeping this array stable
+	// means deck.gl doesn't re-upload the points to the GPU on every pointer move.
+	const bandIndex = (q: Quake) => DEPTH_BANDS.indexOf(depthBand(q.depth));
+	const sorted = $derived([...quakes].sort((a, b) => bandIndex(a) - bandIndex(b) || b.mag - a.mag));
+	/** Look up quakes by id, for the highlight layer. */
+	const byId = $derived(new Map(quakes.map((q) => [q.id, q])));
 
 	const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -208,6 +219,9 @@
 		const inside = inSection;
 		const start = drawStart;
 		const cursor = drawCursor;
+		const lookup = byId;
+		const sizeScale = densityScale(data.length);
+		const dense = sizeScale < 1;
 		if (!layerKit) return [];
 		const { ScatterplotLayer, LineLayer, PathLayer, PolygonLayer, TextLayer } = layerKit;
 
@@ -301,36 +315,63 @@
 				data,
 				pickable: !drawing,
 				billboard: tilted, // face the camera when tilted, lie flat on the map otherwise
-				stroked: true,
+				// When thousands of quakes overlap, outlines turn into grey noise. Drop them and let
+				// semi-transparent dots build up brightness where quakes cluster.
+				stroked: !dense,
 				radiusUnits: 'pixels',
 				lineWidthUnits: 'pixels',
+				// Applied on the GPU: changing it doesn't recompute any per-quake values.
+				radiusScale: sizeScale,
 				getPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
 				getRadius: (q) => magRadius(q.mag),
 				getFillColor: (q) => {
 					const [r, g, b] = depthBand(q.depth).rgb;
 					// Outside the active cross-section, fade quakes back so the slice stands out.
 					const dim = inside && !inside.has(q.id);
-					return [r, g, b, dim ? 45 : tilted ? 200 : 225];
+					return [r, g, b, dim ? 45 : dense ? 150 : tilted ? 200 : 225];
 				},
-				getLineColor: (q) =>
-					q.id === selected || q.id === hovered
-						? [255, 255, 255, 255]
-						: inside && !inside.has(q.id)
-							? [...SURFACE, 60]
-							: [...SURFACE, 255],
-				getLineWidth: (q) => (q.id === selected ? 2.5 : q.id === hovered ? 2 : 1),
+				getLineColor: (q) => (inside && !inside.has(q.id) ? [...SURFACE, 60] : [...SURFACE, 255]),
+				getLineWidth: 1,
 				onClick: (info) => {
 					if (info.object) onselect(info.object.id);
 					return true;
 				},
 				updateTriggers: {
 					getPosition: [tilted, exag],
-					getFillColor: [tilted, inside],
-					getLineColor: [selected, hovered, inside],
-					getLineWidth: [selected, hovered]
+					getFillColor: [tilted, inside, dense],
+					getLineColor: inside
 				}
 			})
 		);
+
+		// Selected / hovered quakes get a white ring in a separate tiny layer. Putting the
+		// ring into the main layer would make deck.gl recompute colours for every quake
+		// (tens of thousands) on each hover; this way only one or two points change.
+		const highlighted = [selected, hovered]
+			.map((id) => (id ? lookup.get(id) : undefined))
+			.filter((q): q is Quake => !!q);
+		if (highlighted.length > 0) {
+			layers.push(
+				new ScatterplotLayer<Quake>({
+					id: 'highlight',
+					data: highlighted,
+					billboard: tilted,
+					filled: false,
+					stroked: true,
+					radiusUnits: 'pixels',
+					lineWidthUnits: 'pixels',
+					getPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
+					getRadius: (q) => magRadius(q.mag) * sizeScale + 1,
+					getLineColor: [255, 255, 255, 255],
+					getLineWidth: (q) => (q.id === selected ? 2.5 : 2),
+					updateTriggers: {
+						getPosition: [tilted, exag],
+						getRadius: sizeScale,
+						getLineWidth: selected
+					}
+				})
+			);
+		}
 
 		if (start && cursor) {
 			// Rubber-band line while the user picks point B.

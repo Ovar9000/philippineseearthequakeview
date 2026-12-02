@@ -6,6 +6,25 @@
 	let { quake, onclose }: { quake: Quake; onclose: () => void } = $props();
 
 	const band = $derived(depthBand(quake.depth));
+
+	/** The agency's own page for the record we're showing. */
+	const link = $derived.by(() => {
+		const [source, id] = [
+			quake.source.slice(0, quake.source.indexOf(':')),
+			quake.source.slice(quake.source.indexOf(':') + 1)
+		];
+		if (source === 'emsc')
+			return {
+				href: `https://www.seismicportal.eu/eventdetails.html?unid=${encodeURIComponent(id)}`,
+				label: 'Event details on EMSC'
+			};
+		if (source === 'usgs')
+			return {
+				href: `https://earthquake.usgs.gov/earthquakes/eventpage/${encodeURIComponent(id)}`,
+				label: 'Event page on USGS'
+			};
+		return null;
+	});
 	let closeBtn: HTMLButtonElement;
 
 	// Move focus into the panel when a new quake is opened, for keyboard users.
@@ -58,14 +77,9 @@
 		</div>
 	</dl>
 
-	<a
-		class="more"
-		href="https://www.seismicportal.eu/eventdetails.html?unid={encodeURIComponent(quake.id)}"
-		target="_blank"
-		rel="noopener noreferrer"
-	>
-		Event details on EMSC
-	</a>
+	{#if link}
+		<a class="more" href={link.href} target="_blank" rel="noopener noreferrer">{link.label}</a>
+	{/if}
 </article>
 
 <style>

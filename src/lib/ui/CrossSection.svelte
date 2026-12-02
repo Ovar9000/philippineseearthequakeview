@@ -13,8 +13,8 @@
 		points: SectionPoint[];
 		selectedId: string | null;
 		hoveredId: string | null;
-		/** Shown when the slice is sparse, to suggest a longer time window. */
-		canWiden: boolean;
+		/** Offer a longer time window (e.g. "Show all years"); null when already at the longest. */
+		widenLabel: string | null;
 		onhover: (id: string | null) => void;
 		onselect: (id: string) => void;
 		onwiden: () => void;
@@ -26,7 +26,7 @@
 		points,
 		selectedId,
 		hoveredId,
-		canWiden,
+		widenLabel,
 		onhover,
 		onselect,
 		onwiden,
@@ -49,7 +49,9 @@
 	const plotH = HEIGHT - M.top - M.bottom;
 
 	/** Smaller than on the map: a slice packs many quakes into a small area. */
-	const dotRadius = (mag: number) => Math.max(2.5, magRadius(mag) * 0.55);
+	// Shrink a little more in very dense slices (e.g. all years).
+	const dotScale = $derived(points.length > 3000 ? 0.4 : 0.55);
+	const dotRadius = (mag: number) => Math.max(2, magRadius(mag) * dotScale);
 
 	const x = (km: number) => M.left + (km / length) * plotW;
 	const y = (km: number) => M.top + (km / maxDepth) * plotH;
@@ -69,6 +71,58 @@
 	// Draw big quakes first, so small ones stay on top and clickable.
 	const drawOrder = $derived([...points].sort((a, b) => b.quake.mag - a.quake.mag));
 	const hovered = $derived(points.find((p) => p.quake.id === hoveredId));
+
+	let dotsCanvas: HTMLCanvasElement | undefined = $state();
+	let ringCanvas: HTMLCanvasElement | undefined = $state();
+
+	/** Size a canvas for the screen's pixel density and return a cleared 2D context. */
+	function prepare(c: HTMLCanvasElement, w: number) {
+		const dpr = devicePixelRatio || 1;
+		c.width = Math.round(w * dpr);
+		c.height = Math.round(HEIGHT * dpr);
+		const ctx = c.getContext('2d');
+		ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+		ctx?.clearRect(0, 0, w, HEIGHT);
+		return ctx;
+	}
+
+	// Dots: redrawn only when the data or the chart size changes.
+	$effect(() => {
+		const order = drawOrder;
+		const w = width;
+		void maxDepth; // re-run when the depth scale changes
+		const ctx = dotsCanvas && prepare(dotsCanvas, w);
+		if (!ctx) return;
+		ctx.lineWidth = 1;
+		ctx.strokeStyle = '#1b1b1d'; // surface ring, so overlapping dots stay separable
+		for (const p of order) {
+			ctx.beginPath();
+			ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag), 0, Math.PI * 2);
+			ctx.globalAlpha = 0.92;
+			ctx.fillStyle = depthBand(p.quake.depth).hex;
+			ctx.fill();
+			ctx.globalAlpha = 1;
+			ctx.stroke();
+		}
+	});
+
+	// Rings for the selected / hovered quake live on their own canvas, so hovering
+	// redraws two circles instead of thousands.
+	$effect(() => {
+		const ids = [selectedId, hoveredId];
+		const w = width;
+		void maxDepth;
+		const ctx = ringCanvas && prepare(ringCanvas, w);
+		if (!ctx) return;
+		ctx.lineWidth = 2;
+		ctx.strokeStyle = '#fff';
+		for (const p of points) {
+			if (!ids.includes(p.quake.id)) continue;
+			ctx.beginPath();
+			ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag) + 1, 0, Math.PI * 2);
+			ctx.stroke();
+		}
+	});
 
 	/** Find the nearest quake to the pointer, within a generous hit radius. */
 	function nearest(px: number, py: number): SectionPoint | undefined {
@@ -135,10 +189,8 @@
 		{Math.round(length).toLocaleString()} km long · depth drawn {verticalScale >= 1
 			? `${verticalScale.toFixed(1)}× taller`
 			: `${(1 / verticalScale).toFixed(1)}× shorter`} than distance
-		{#if canWiden && points.length < 25}
-			· <button type="button" class="link" onclick={onwiden}>
-				Show 1 year for a fuller picture
-			</button>
+		{#if widenLabel}
+			· <button type="button" class="link" onclick={onwiden}>{widenLabel}</button>
 		{/if}
 	</p>
 
@@ -175,6 +227,20 @@
 		</div>
 	{:else}
 		<div class="chart" bind:clientWidth={width}>
+			<!-- Dots are drawn on a canvas: thousands of SVG elements would make every
+			     hover re-render slow. The SVG on top keeps the axes, labels and pointer events. -->
+			<canvas
+				bind:this={dotsCanvas}
+				style:width="{width}px"
+				style:height="{HEIGHT}px"
+				aria-hidden="true"
+			></canvas>
+			<canvas
+				bind:this={ringCanvas}
+				style:width="{width}px"
+				style:height="{HEIGHT}px"
+				aria-hidden="true"
+			></canvas>
 			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
 			<svg
 				{width}
@@ -204,19 +270,6 @@
 				<line class="end" x1={x(length)} x2={x(length)} y1={M.top - 4} y2={M.top + plotH} />
 				<text class="endlabel" x={x(0)} y={M.top - 8} text-anchor="middle">A</text>
 				<text class="endlabel" x={x(length)} y={M.top - 8} text-anchor="middle">B</text>
-
-				<!-- Quakes -->
-				{#each drawOrder as p (p.quake.id)}
-					{@const ring = p.quake.id === selectedId || p.quake.id === hoveredId}
-					<circle
-						cx={x(p.along)}
-						cy={y(p.quake.depth)}
-						r={dotRadius(p.quake.mag)}
-						fill={depthBand(p.quake.depth).hex}
-						class="dot"
-						class:ring
-					/>
-				{/each}
 			</svg>
 
 			{#if hovered && pointer}
@@ -325,7 +378,13 @@
 		position: relative;
 		min-inline-size: 0;
 	}
+	canvas {
+		position: absolute;
+		inset: 0 auto auto 0;
+		pointer-events: none;
+	}
 	svg {
+		position: relative;
 		display: block;
 		touch-action: pan-y;
 	}
@@ -349,15 +408,6 @@
 		fill: var(--ink);
 		font-size: 12px;
 		font-weight: 700;
-	}
-	.dot {
-		stroke: #1b1b1d;
-		stroke-width: 1;
-		fill-opacity: 0.92;
-	}
-	.dot.ring {
-		stroke: #fff;
-		stroke-width: 2;
 	}
 	.tip {
 		position: absolute;

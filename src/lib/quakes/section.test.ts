@@ -6,6 +6,7 @@ import type { Quake } from './types.js';
 function quake(id: string, lon: number, lat: number, depth = 10): Quake {
 	return {
 		id,
+		source: id,
 		time: 0,
 		lat,
 		lon,
