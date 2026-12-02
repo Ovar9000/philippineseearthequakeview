@@ -3,6 +3,9 @@
  *
  *   bun scripts/import-history.ts            # download (or reuse cached) data, write data/import.sql
  *   bun scripts/import-history.ts --refresh  # ignore the cache and download everything again
+ *   bun scripts/import-history.ts --isc      # also include ISC pre-2019 (PHIVOLCS "MAN" + ISC M3.0+, 2010–2018)
+ *   bun scripts/import-history.ts --isc --isc-from 2000
+ *                                            # include ISC pre-2019 starting from a custom year
  *   bun scripts/import-history.ts --max-writes 90000
  *                                            # split into data/import-1.sql, -2, … (Workers Free plan)
  *
@@ -16,20 +19,25 @@
  *
  * Sources:
  *   USGS  1900 → now   (mostly M4.5+ outside the US; the only source for old quakes)
+ *   ISC   2010 → 2018  (opt-in with --isc: PHIVOLCS "MAN" + ISC M3.0+ local quakes pre-2019)
  *   EMSC  2019 → now   (relays PHIVOLCS, so it has the many small local quakes)
- * The two overlap from 2019, so records are merged with the same logic the
- * scheduled ingest Worker uses (src/lib/quakes/merge.ts).
+ * All sources are merged with the same logic the scheduled ingest Worker uses
+ * (src/lib/quakes/merge.ts).
  */
 import { mkdirSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fetchUsgs } from '../src/lib/sources/usgs.js';
 import { fetchEmsc, fdsnTime } from '../src/lib/sources/emsc.js';
+import { fetchIsc } from '../src/lib/sources/isc.js';
 import { mergeRecords, type SourceRecord, type StoredQuake } from '../src/lib/quakes/merge.js';
 
 const ROOT = join(import.meta.dir, '..');
 const CACHE = join(ROOT, 'data', 'cache');
 const DATA = join(ROOT, 'data');
 const refresh = process.argv.includes('--refresh');
+const includeIsc = process.argv.includes('--isc');
+const iscFromArg = process.argv.indexOf('--isc-from');
+const iscFromYear = iscFromArg > 0 ? Number(process.argv[iscFromArg + 1]) : 2010;
 const maxWritesArg = process.argv.indexOf('--max-writes');
 const maxWrites = maxWritesArg > 0 ? Number(process.argv[maxWritesArg + 1]) : Infinity;
 if (!(maxWrites > 0))
@@ -87,18 +95,29 @@ for (const year of EMSC_YEARS) {
 	emsc.push(...(await cached(`emsc-${year}`, year === thisYear, () => fetchEmsc({ start, end }))));
 }
 
+const isc: SourceRecord[] = [];
+if (includeIsc) {
+	console.log(`ISC (${iscFromYear}–2018, M3.0+)`);
+	for (let year = iscFromYear; year <= 2018; year++) {
+		const start = `${year}-01-01T00:00:00`;
+		const end = `${year + 1}-01-01T00:00:00`;
+		isc.push(...(await cached(`isc-${year}`, false, () => fetchIsc({ start, end, minMag: 3.0 }))));
+	}
+}
+
 console.log('\nMerging…');
-const { changed: quakes, links } = mergeRecords([], [...usgs, ...emsc]);
+const { changed: quakes, links } = mergeRecords([], [...usgs, ...isc, ...emsc]);
 quakes.sort((a, b) => a.time - b.time);
 
 const merged = quakes.filter((q) => q.sources.length > 1).length;
 const byRank = [0, 1, 2].map((r) => quakes.filter((q) => q.rank === r).length);
 console.log(`  USGS records        ${usgs.length.toLocaleString()}`);
+if (includeIsc) console.log(`  ISC records         ${isc.length.toLocaleString()}`);
 console.log(`  EMSC records        ${emsc.length.toLocaleString()}`);
 console.log(`  earthquakes         ${quakes.length.toLocaleString()}`);
-console.log(`  reported by both    ${merged.toLocaleString()}`);
+console.log(`  reported by 2+      ${merged.toLocaleString()}`);
 console.log(
-	`  shown from          PHIVOLCS ${byRank[0].toLocaleString()} · USGS ${byRank[1].toLocaleString()} · other ${byRank[2].toLocaleString()}`
+	`  shown from          PHIVOLCS ${byRank[0].toLocaleString()} · USGS/ISC ${byRank[1].toLocaleString()} · other ${byRank[2].toLocaleString()}`
 );
 
 // ---------------------------------------------------------------------------

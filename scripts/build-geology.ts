@@ -16,7 +16,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { FaultFile, FaultLine, TrenchLabel } from '../src/lib/geology/types.js';
+import type { FaultFile, FaultLine, TrenchLabel, Volcano } from '../src/lib/geology/types.js';
 
 const ROOT = join(import.meta.dir, '..');
 const CACHE = join(ROOT, 'data', 'cache', 'gem_active_faults.geojson');
@@ -131,16 +131,64 @@ for (const t of TRENCHES) {
 	}
 }
 
+/**
+ * PHIVOLCS's 24 active volcanoes (coordinates from Smithsonian Global Volcanism Program /
+ * PHIVOLCS). Plotting them on the surface shows how the volcanic arc tracks directly above
+ * the ~100 km depth contour of the subducting Manila, Philippine, Negros and Cotabato slabs.
+ */
+const VOLCANOES: Volcano[] = [
+	{ name: 'Iraya', at: [122.01, 20.469], elevationM: 1009, province: 'Batanes' },
+	{ name: 'Smith', at: [121.917, 19.534], elevationM: 688, province: 'Cagayan (Babuyan)' },
+	{ name: 'Babuyan Claro', at: [121.95, 19.524], elevationM: 1080, province: 'Cagayan (Babuyan)' },
+	{ name: 'Didicas', at: [122.202, 19.077], elevationM: 228, province: 'Cagayan (Babuyan)' },
+	{
+		name: 'Camiguin de Babuyanes',
+		at: [121.86, 18.83],
+		elevationM: 712,
+		province: 'Cagayan (Babuyan)'
+	},
+	{ name: 'Cagua', at: [122.123, 18.222], elevationM: 1133, province: 'Cagayan' },
+	{
+		name: 'Pinatubo',
+		at: [120.35, 15.13],
+		elevationM: 1486,
+		province: 'Zambales / Tarlac / Pampanga'
+	},
+	{ name: 'Taal', at: [120.993, 14.002], elevationM: 311, province: 'Batangas' },
+	{ name: 'Banahaw', at: [121.492, 14.067], elevationM: 2158, province: 'Laguna / Quezon' },
+	{ name: 'Isarog', at: [123.38, 13.658], elevationM: 1966, province: 'Camarines Sur' },
+	{ name: 'Iriga', at: [123.457, 13.457], elevationM: 1196, province: 'Camarines Sur' },
+	{ name: 'Mayon', at: [123.685, 13.257], elevationM: 2462, province: 'Albay' },
+	{ name: 'Bulusan', at: [124.05, 12.77], elevationM: 1565, province: 'Sorsogon' },
+	{ name: 'Biliran', at: [124.535, 11.523], elevationM: 1301, province: 'Biliran' },
+	{ name: 'Kanlaon', at: [123.132, 10.412], elevationM: 2435, province: 'Negros' },
+	{ name: 'Cabalian', at: [125.221, 10.287], elevationM: 945, province: 'Southern Leyte' },
+	{ name: 'Hibok-Hibok', at: [124.673, 9.203], elevationM: 1332, province: 'Camiguin' },
+	{ name: 'Musuan', at: [125.068, 7.877], elevationM: 646, province: 'Bukidnon' },
+	{ name: 'Makaturing', at: [124.32, 7.647], elevationM: 1940, province: 'Lanao del Sur' },
+	{ name: 'Ragang', at: [124.505, 7.692], elevationM: 2815, province: 'Lanao del Sur / Cotabato' },
+	{ name: 'Leonard Kniaseff', at: [126.047, 7.382], elevationM: 1190, province: 'Davao de Oro' },
+	{ name: 'Matutum', at: [125.074, 6.361], elevationM: 2286, province: 'South Cotabato' },
+	{
+		name: 'Parker (Melibengoy)',
+		at: [124.892, 6.113],
+		elevationM: 1824,
+		province: 'South Cotabato'
+	},
+	{ name: 'Bud Dajo', at: [121.057, 6.013], elevationM: 620, province: 'Sulu' }
+];
+
 const out: FaultFile = {
 	source:
-		'GEM Global Active Faults Database (CC BY-SA 4.0); coastline: Natural Earth (public domain)',
+		'GEM Global Active Faults Database (CC BY-SA 4.0); coastline: Natural Earth (public domain); volcanoes: PHIVOLCS / Smithsonian GVP',
 	faults,
 	trenches,
 	labels,
-	coast
+	coast,
+	volcanoes: VOLCANOES
 };
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(OUT, JSON.stringify(out));
 console.log(
-	`Wrote ${OUT}: ${faults.length} faults, ${trenches.length} trench segments, ${coast.length} coast lines, ${(Bun.file(OUT).size / 1024).toFixed(0)} KB`
+	`Wrote ${OUT}: ${faults.length} faults, ${trenches.length} trench segments, ${coast.length} coast lines, ${VOLCANOES.length} volcanoes, ${(Bun.file(OUT).size / 1024).toFixed(0)} KB`
 );

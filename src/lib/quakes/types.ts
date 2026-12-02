@@ -49,5 +49,3 @@ export interface QuakeFeed {
 
 /** Days back from now, or 'all' for the full history (loaded decade by decade). */
 export type TimeWindow = 1 | 7 | 30 | 365 | 'all';
-
-export type MapView = 'map' | 'depth';

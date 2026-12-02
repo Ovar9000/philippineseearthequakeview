@@ -44,13 +44,13 @@ export const MATCH_MAG = 1.5;
 
 /**
  * Which record to show when several describe the same earthquake.
- * 0: PHIVOLCS (the local agency, densest network in the Philippines)
- * 1: USGS (consistent global catalogue, moment magnitudes)
+ * 0: PHIVOLCS (EMSC code PIVS or ISC code MAN — the local agency with the densest network)
+ * 1: USGS or ISC reviewed bulletin (consistent global/reviewed solutions)
  * 2: anything else EMSC relays
  */
 export function rankOf(r: Pick<SourceRecord, 'sourceKey' | 'author'>): number {
-	if (r.author === 'PIVS') return 0;
-	if (r.sourceKey.startsWith('usgs:')) return 1;
+	if (r.author === 'PIVS' || r.author === 'MAN') return 0;
+	if (r.sourceKey.startsWith('usgs:') || r.sourceKey.startsWith('isc:')) return 1;
 	return 2;
 }
 

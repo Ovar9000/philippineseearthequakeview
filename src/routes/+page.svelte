@@ -1,8 +1,10 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import QuakeMap from '#lib/map/QuakeMap.svelte';
 	import Filters from '#lib/ui/Filters.svelte';
 	import Timeline from '#lib/ui/Timeline.svelte';
 	import QuakeDetail from '#lib/ui/QuakeDetail.svelte';
+	import NotableSpotlight from '#lib/ui/NotableSpotlight.svelte';
 	import CrossSection from '#lib/ui/CrossSection.svelte';
 	import { formatRelative } from '#lib/quakes/format.js';
 	import {
@@ -21,28 +23,29 @@
 	} from '#lib/quakes/section.js';
 	import { fromColumns } from '#lib/quakes/columns.js';
 	import { currentDecade, decadesNewestFirst } from '#lib/quakes/history.js';
-	import type { MapView, Quake, QuakeFeed, TimeWindow } from '#lib/quakes/types.js';
+	import {
+		findNotableForQuake,
+		findQuakeForNotable,
+		type NotableEvent,
+		type NotableFile
+	} from '#lib/quakes/notable.js';
+	import type { Quake, QuakeFeed, TimeWindow } from '#lib/quakes/types.js';
 
 	/** Short windows refresh every minute; a year or the full history barely changes. */
 	const isLongWindow = (d: TimeWindow) => d === 'all' || d > 30;
 	const refreshMs = (d: TimeWindow) => (isLongWindow(d) ? 15 * 60_000 : 60_000);
 	const WINDOWS: { days: TimeWindow; label: string }[] = [
-		{ days: 1, label: '24 h' },
-		{ days: 7, label: '7 days' },
-		{ days: 30, label: '30 days' },
-		{ days: 365, label: '1 year' },
+		{ days: 1, label: '24h' },
+		{ days: 7, label: '7d' },
+		{ days: 30, label: '30d' },
+		{ days: 365, label: '1y' },
 		{ days: 'all', label: 'All' }
 	];
-	const VIEWS: { value: MapView; label: string; note: string }[] = [
-		{ value: 'depth', label: 'Underground', note: 'Each quake at its true depth' },
-		{ value: 'map', label: 'Surface', note: 'Where it shook, seen from above' }
-	];
-	/** "216 earthquakes in the last 30 days…" */
 	const WINDOW_PHRASE: Record<string, string> = {
-		1: 'in the last 24 hours',
-		7: 'in the last 7 days',
-		30: 'in the last 30 days',
-		365: 'in the past year',
+		1: 'last 24h',
+		7: 'last 7d',
+		30: 'last 30d',
+		365: 'past year',
 		all: 'since 1901'
 	};
 
@@ -51,23 +54,35 @@
 	const DAY_MS = 86_400_000;
 
 	let days = $state<TimeWindow>(30);
-	// The underground view is the point of the atlas, so it's where you land.
-	let view = $state<MapView>('depth');
 	/** Drone shot: the camera circles the islands until the user takes over. */
 	let orbiting = $state(false);
-	/** Dive: the camera drops level with the ground to look sideways into it. */
-	let diving = $state(false);
-
-	function toggleDive() {
-		diving = !diving;
-		if (diving) view = 'depth';
-	}
 	/** Smallest magnitude shown; MAG_SLIDER.min means "all sizes". */
 	let magMin = $state<number>(MAG_SLIDER.min);
 	/** Depth range shown, km; DEPTH_MAX_KM at the top includes anything deeper. */
 	let depthRange = $state<[number, number]>([0, DEPTH_MAX_KM]);
 	let showFaults = $state(true);
 	let selectedId = $state<string | null>(null);
+
+	// Panel state: open by default on desktop (collapsible for showcase), closed bottom sheet on mobile.
+	let desktopOpen = $state(true);
+	let mobileOpen = $state(false);
+	let isCompact = $state(false);
+	let panelTab = $state<'filters' | 'sections'>('filters');
+
+	const controlsExpanded = $derived(isCompact ? mobileOpen : desktopOpen);
+
+	function toggleControls() {
+		if (isCompact) mobileOpen = !mobileOpen;
+		else desktopOpen = !desktopOpen;
+	}
+
+	/** Notable Philippine earthquakes (NOAA NCEI + USGS + curated footage). */
+	let notable = $state.raw<NotableEvent[]>([]);
+	/** Spotlight pop-up triggered by timeline playback or clicking a notable marker. */
+	let spotlight = $state<{ event: NotableEvent; fromPlayback: boolean; pinned: boolean } | null>(
+		null
+	);
+	let holdSlow = $state(false);
 
 	// $state.raw: the array is replaced wholesale on each refresh, never mutated,
 	// so skip Svelte's deep proxy (which would be slow for thousands of rows).
@@ -77,6 +92,23 @@
 	let now = $state(Date.now());
 
 	let mapRef: ReturnType<typeof QuakeMap> | undefined = $state();
+	let timelineRef: ReturnType<typeof Timeline> | undefined = $state();
+
+	onMount(() => {
+		const mq = matchMedia('(max-width: 48rem)');
+		const sync = () => (isCompact = mq.matches);
+		sync();
+		mq.addEventListener('change', sync);
+
+		fetch('/data/notable.json')
+			.then((r) => (r.ok ? (r.json() as Promise<NotableFile>) : null))
+			.then((file) => {
+				if (file?.events) notable = file.events;
+			})
+			.catch(() => {});
+
+		return () => mq.removeEventListener('change', sync);
+	});
 
 	// --- time ---------------------------------------------------------------------
 	/** The loaded window, from the window buttons. */
@@ -124,7 +156,6 @@
 		return c;
 	});
 
-	/** "in the last 30 days", or the dates of a range picked on the timeline. */
 	const rangeDate = new Intl.DateTimeFormat('en-PH', {
 		year: 'numeric',
 		month: 'short',
@@ -133,10 +164,42 @@
 	});
 	const periodPhrase = $derived(
 		timeSelection
-			? `between ${rangeDate.format(timeRange[0])} and ${rangeDate.format(timeRange[1])}`
+			? `${rangeDate.format(timeRange[0])} – ${rangeDate.format(timeRange[1])}`
 			: WINDOW_PHRASE[String(days)]
 	);
 	const selected = $derived(selectedId ? quakes.find((q) => q.id === selectedId) : undefined);
+	/** If the selected quake matches a notable event, show the full spotlight instead of plain detail. */
+	const selectedNotable = $derived(
+		selected && notable.length > 0 ? findNotableForQuake(selected, notable) : null
+	);
+	/** Active notable spotlight: either playback/timeline-triggered or matched from the selected quake. */
+	const activeSpotlight = $derived(
+		spotlight
+			? spotlight
+			: selectedNotable
+				? { event: selectedNotable, fromPlayback: false, pinned: true }
+				: null
+	);
+	/** Quake object ringed on the map when a notable spotlight is active. */
+	const spotlightQuake = $derived.by<Quake | null>(() => {
+		if (!activeSpotlight) return null;
+		const matched = findQuakeForNotable(activeSpotlight.event, quakes);
+		if (matched) return matched;
+		const e = activeSpotlight.event;
+		return {
+			id: e.id,
+			source: e.usgsId ? `usgs:${e.usgsId}` : e.id,
+			time: e.time,
+			lat: e.lat,
+			lon: e.lon,
+			depth: e.depth ?? 15,
+			mag: e.mag,
+			magType: 'Mw',
+			region: e.title,
+			author: 'NOAA',
+			updated: e.time
+		};
+	});
 	const largest = $derived(
 		visible.reduce<Quake | undefined>((a, q) => (!a || q.mag > a.mag ? q : a), undefined)
 	);
@@ -155,17 +218,26 @@
 			? customSection
 			: (SECTION_PRESETS.find((s) => s.id === sectionId) ?? null)
 	);
+	const hasActiveFilters = $derived(
+		magMin > MAG_SLIDER.min ||
+			depthRange[0] > 0 ||
+			depthRange[1] < DEPTH_MAX_KM ||
+			!showFaults ||
+			!!section
+	);
 	const sectionPoints = $derived(section ? projectOntoSection(visible, section) : []);
 	const inSection = $derived(section ? new Set(sectionPoints.map((p) => p.quake.id)) : null);
 
 	function toggleSection(id: string) {
 		drawing = false;
 		sectionId = sectionId === id ? null : id;
+		if (isCompact) mobileOpen = false;
 	}
 
 	function startDrawing() {
 		sectionId = null;
 		drawing = true;
+		if (isCompact) mobileOpen = false;
 	}
 
 	function finishDrawing(a: LonLat, b: LonLat) {
@@ -237,7 +309,6 @@
 			errorMessage = '';
 		} catch (err) {
 			if ((err as Error).name === 'AbortError') return;
-			// Keep showing the last good data; just flag that loading failed.
 			status = 'error';
 			errorMessage = (err as Error).message;
 			progress = null;
@@ -248,10 +319,11 @@
 	$effect(() => {
 		const d = days;
 		status = 'loading';
-		// A new window starts with its whole range selected and playback stopped.
 		timeSelection = null;
 		playing = false;
 		playhead = null;
+		spotlight = null;
+		holdSlow = false;
 		load(d);
 
 		const every = refreshMs(d);
@@ -274,12 +346,70 @@
 
 	function pick(q: Quake | undefined) {
 		if (!q) return;
+		spotlight = null;
 		selectedId = q.id;
 		mapRef?.focus(q);
 	}
 
+	function handleMapSelect(id: string | null) {
+		spotlight = null;
+		holdSlow = false;
+		selectedId = id;
+		if (id && isCompact) mobileOpen = false;
+	}
+
+	function handlePlaybackNotable(event: NotableEvent) {
+		if (spotlight?.pinned) return;
+		spotlight = { event, fromPlayback: true, pinned: false };
+	}
+
+	function handleSlowEnd() {
+		if (spotlight && !spotlight.pinned && !holdSlow) {
+			spotlight = null;
+		}
+	}
+
+	function handlePickNotable(event: NotableEvent) {
+		selectedId = null;
+		if (isCompact) mobileOpen = false;
+		spotlight = { event, fromPlayback: false, pinned: true };
+		const matched = findQuakeForNotable(event, quakes);
+		if (matched) {
+			mapRef?.focus(matched);
+		} else {
+			mapRef?.focus({
+				id: event.id,
+				source: event.id,
+				time: event.time,
+				lat: event.lat,
+				lon: event.lon,
+				depth: event.depth ?? 15,
+				mag: event.mag,
+				magType: 'Mw',
+				region: event.title,
+				author: 'NOAA',
+				updated: event.time
+			});
+		}
+	}
+
+	function closeSpotlight() {
+		spotlight = null;
+		selectedId = null;
+		holdSlow = false;
+		timelineRef?.resumeSpeed();
+	}
+
+	function handleWatchFootage() {
+		if (spotlight) spotlight = { ...spotlight, pinned: true, fromPlayback: false };
+		timelineRef?.pause();
+	}
+
 	function onkeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape' && drawing) drawing = false;
+		if (e.key === 'Escape') {
+			if (drawing) drawing = false;
+			else if (mobileOpen) mobileOpen = false;
+		}
 	}
 </script>
 
@@ -289,17 +419,17 @@
 	<title>Philippine Earthquake Atlas</title>
 	<meta
 		name="description"
-		content="Recent earthquakes in the Philippines on a map, including how deep underground each one struck."
+		content="Earthquakes in the Philippines on a chart map, showing how deep underground each one struck from 1901 to today."
 	/>
 </svelte:head>
 
-<main class:has-section={!!section}>
+<main class:has-section={!!section} class:rail-collapsed={!desktopOpen}>
 	<QuakeMap
 		bind:this={mapRef}
 		quakes={mapQuakes}
-		{view}
 		{selectedId}
 		{hoveredId}
+		{spotlightQuake}
 		{section}
 		{inSection}
 		{drawing}
@@ -307,213 +437,250 @@
 		time={{ origin: domain[0], range: timeRange }}
 		play={playhead !== null ? { t: playhead, trail } : null}
 		bind:orbiting
-		{diving}
-		onselect={(id) => (selectedId = id)}
+		onselect={handleMapSelect}
 		ondraw={finishDrawing}
 	/>
 
-	<aside class="panel rail" aria-label="Earthquake view and filters">
-		<header class="masthead">
-			<h1>Philippine Earthquake Atlas</h1>
-			<p class="summary" aria-live="polite">
-				{#if status === 'loading' && quakes.length === 0}
-					Loading earthquakes…
-				{:else if visible.length === 0}
-					No earthquakes match these filters {periodPhrase}. Try a longer time range, a smaller
-					magnitude or a wider depth range.
-				{:else}
-					<strong>{visible.length.toLocaleString()}</strong>
-					{visible.length === 1 ? 'earthquake' : 'earthquakes'}
-					{periodPhrase}.
-					{#if largest && deepest}
-						The strongest was
-						<button type="button" class="link" onclick={() => pick(largest)}>
-							M{largest.mag.toFixed(1)}
-						</button>; the deepest began
-						<button type="button" class="link" onclick={() => pick(deepest)}>
-							{deepest.depth.toFixed(0)} km down
-						</button>.
-					{/if}
-				{/if}
-				{#if progress}
-					<span class="updating">
-						Loading history, {progress.done} of {progress.total} decades…
-					</span>
-				{:else if status === 'loading' && quakes.length > 0}
-					<span class="updating">Updating…</span>
-				{/if}
-			</p>
-		</header>
-
-		<fieldset class="views">
-			<legend class="visually-hidden">View</legend>
-			{#each VIEWS as v (v.value)}
-				<label>
-					<input
-						type="radio"
-						name="view"
-						value={v.value}
-						bind:group={view}
-						onchange={() => (diving = false)}
-					/>
-					<svg class="view-icon" viewBox="0 0 40 28" aria-hidden="true">
-						{#if v.value === 'depth'}
-							<!-- A tilted ground plane with quakes hanging below it -->
-							<path class="plane" d="M4 9 L22 4 L36 9 L18 14 Z" />
-							<path class="drop" d="M13 11 V19 M22 9 V24 M28 10 V16" />
-							<circle class="quake" cx="13" cy="19" r="1.8" />
-							<circle class="quake" cx="22" cy="24" r="2.2" />
-							<circle class="quake" cx="28" cy="16" r="1.5" />
-						{:else}
-							<!-- A flat map with quakes on it -->
-							<rect class="plane" x="5" y="5" width="30" height="18" rx="2" />
-							<circle class="quake" cx="14" cy="12" r="1.8" />
-							<circle class="quake" cx="22" cy="16" r="2.2" />
-							<circle class="quake" cx="28" cy="10" r="1.5" />
+	<!-- Non-blurred wrapper keeps topbar + desktop rail stacked with zero overlap at any text size,
+	     while still letting the mobile bottom sheet fix cleanly to the viewport. -->
+	<div class="chrome-left">
+		<!-- Compact persistent header: top-left card on desktop, single slim bar on mobile. -->
+		<header class="panel topbar">
+			<div class="brand">
+				<h1>Philippine Earthquake Atlas</h1>
+				<p class="summary" aria-live="polite">
+					{#if status === 'loading' && quakes.length === 0}
+						Loading…
+					{:else if visible.length === 0}
+						No matches ({periodPhrase})
+					{:else}
+						<strong>{visible.length.toLocaleString()}</strong>
+						<span class="period"> · {periodPhrase}</span>
+						{#if largest}
+							·
+							<button type="button" class="link" onclick={() => pick(largest)}>
+								M{largest.mag.toFixed(1)}
+							</button>
 						{/if}
-					</svg>
-					<span class="view-label">{v.label}</span>
-					<span class="view-note">{v.note}</span>
-				</label>
-			{/each}
-		</fieldset>
-
-		<div class="camera" role="group" aria-label="Camera moves">
-			<button
-				type="button"
-				class="chip"
-				aria-pressed={orbiting}
-				onclick={() => (orbiting = !orbiting)}
-			>
-				<svg viewBox="0 0 20 20" aria-hidden="true">
-					<ellipse cx="10" cy="11" rx="7.5" ry="3.5" />
-					<path d="M15.5 6.2 L17.6 8.3 L14.8 9" />
-					<circle cx="10" cy="7" r="1.6" />
-				</svg>
-				{orbiting ? 'Stop orbit' : 'Orbit'}
-			</button>
-			<button type="button" class="chip" aria-pressed={diving} onclick={toggleDive}>
-				<svg viewBox="0 0 20 20" aria-hidden="true">
-					<path d="M2 7 H18" />
-					<path d="M10 3 V15 M6.5 11.5 L10 15 L13.5 11.5" />
-				</svg>
-				{diving ? 'Back up' : 'Dive below the surface'}
-			</button>
-		</div>
-
-		{#if diving}
-			<p class="hint">
-				You're about 350 km below the islands, looking north. The coastline and faults are overhead;
-				depth is drawn 2× deeper. Right-drag, or drag with two fingers, to look around.
-			</p>
-		{:else if view === 'depth'}
-			<p class="hint">
-				Depth is drawn 2× deeper than true scale. Right-drag, or drag with two fingers, to look
-				around.
-			</p>
-		{/if}
-
-		<fieldset class="segmented">
-			<legend>Time window</legend>
-			<div class="options">
-				{#each WINDOWS as w (w.days)}
-					<label>
-						<input type="radio" name="window" value={w.days} bind:group={days} />{w.label}
-					</label>
-				{/each}
+						{#if deepest}
+							·
+							<button type="button" class="link" onclick={() => pick(deepest)}>
+								{deepest.depth.toFixed(0)} km
+							</button>
+						{/if}
+					{/if}
+					{#if progress}
+						<span class="updating"> ({progress.done}/{progress.total})</span>
+					{/if}
+				</p>
 			</div>
-		</fieldset>
 
-		<div class="group">
-			<Filters {magCounts} {depthCounts} bind:magMin bind:depthRange />
-		</div>
-
-		<label class="switch">
-			<input type="checkbox" role="switch" bind:checked={showFaults} />
-			<span class="track" aria-hidden="true"></span>
-			<span>
-				Active faults and trenches
-				<span class="switch-note">Where the plates meet and the crust breaks</span>
-			</span>
-		</label>
-
-		<div class="group sections" role="group" aria-labelledby="sections-label">
-			<p id="sections-label" class="label">
-				Slice through the ground <span class="aside">cross-section</span>
-			</p>
-			<div class="section-buttons">
-				{#each SECTION_PRESETS as s (s.id)}
-					<button
-						type="button"
-						class="chip"
-						aria-pressed={sectionId === s.id}
-						onclick={() => toggleSection(s.id)}
-					>
-						{s.name}
-					</button>
-				{/each}
+			<div class="top-actions">
 				<button
 					type="button"
-					class="chip"
-					aria-pressed={drawing || sectionId === 'custom'}
-					onclick={() => (drawing ? (drawing = false) : startDrawing())}
+					class="tool-btn"
+					aria-pressed={orbiting}
+					onclick={() => (orbiting = !orbiting)}
 				>
-					{drawing ? 'Cancel drawing' : 'Draw your own'}
+					<svg viewBox="0 0 20 20" aria-hidden="true">
+						<ellipse cx="10" cy="11" rx="7.5" ry="3.5" />
+						<path d="M15.5 6.2 L17.6 8.3 L14.8 9" />
+						<circle cx="10" cy="7" r="1.6" />
+					</svg>
+					<span>Orbit</span>
+				</button>
+
+				<button
+					type="button"
+					class="tool-btn controls-toggle"
+					aria-expanded={controlsExpanded}
+					aria-controls="controls-panel"
+					onclick={toggleControls}
+				>
+					<svg viewBox="0 0 20 20" aria-hidden="true">
+						<path d="M3 6h14M6 10h8M8 14h4" />
+					</svg>
+					<span>{controlsExpanded && !isCompact ? 'Hide' : 'Controls'}</span>
+					{#if hasActiveFilters && !controlsExpanded}
+						<span class="active-dot" aria-hidden="true"></span>
+					{/if}
 				</button>
 			</div>
-			{#if drawing}
-				<p class="hint" role="status">Click two points on the map: A, then B. Esc cancels.</p>
-			{/if}
-		</div>
+		</header>
 
-		<footer>
-			{#if status === 'error'}
-				<p class="warn" role="status">
-					{errorMessage || "Couldn't load earthquakes."}
-					{#if quakes.length > 0}Showing the last data we had.{/if}
-				</p>
-			{:else if generated}
-				<p>
-					Updated {formatRelative(generated, now)}; refreshes every
-					{isLongWindow(days) ? '15 minutes' : 'minute'}.
-					{#if origin === 'emsc'}
-						Live from EMSC, as no database is set up.
-					{/if}
-				</p>
-			{/if}
-			<p>
-				Earthquakes from
-				<a href="https://www.phivolcs.dost.gov.ph/" target="_blank" rel="noopener noreferrer">
-					PHIVOLCS
-				</a>
-				and other agencies via
-				<a href="https://www.seismicportal.eu/" target="_blank" rel="noopener noreferrer">EMSC</a>,
-				and
-				<a href="https://earthquake.usgs.gov/" target="_blank" rel="noopener noreferrer">USGS</a>
-				for history since 1901. Faults from the
-				<a
-					href="https://github.com/GEMScienceTools/gem-global-active-faults"
-					target="_blank"
-					rel="noopener noreferrer"
+		{#if mobileOpen}
+			<button
+				type="button"
+				class="sheet-scrim"
+				aria-label="Close controls"
+				onclick={() => (mobileOpen = false)}
+			></button>
+		{/if}
+
+		<!-- Organized controls: calm left rail on desktop, clean slide-up bottom sheet on mobile. -->
+		<aside
+			id="controls-panel"
+			class="panel controls-sheet"
+			class:desktop-closed={!desktopOpen}
+			class:mobile-open={mobileOpen}
+			aria-label="Earthquake filters and cross-sections"
+		>
+			<div class="sheet-head">
+				<h2>Controls</h2>
+				<button
+					type="button"
+					class="icon-close"
+					aria-label="Close controls"
+					onclick={() => (mobileOpen = false)}
 				>
-					GEM Global Active Faults Database
-				</a>
-				(CC BY-SA 4.0); coastline from
-				<a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">
-					Natural Earth
-				</a>. Not an official warning service.
-			</p>
-		</footer>
-	</aside>
+					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
+				</button>
+			</div>
+
+			<fieldset class="segmented">
+				<legend>Time window</legend>
+				<div class="options">
+					{#each WINDOWS as w (w.days)}
+						<label>
+							<input type="radio" name="window" value={w.days} bind:group={days} />{w.label}
+						</label>
+					{/each}
+				</div>
+			</fieldset>
+
+			<fieldset class="segmented tabs">
+				<legend class="visually-hidden">Control section</legend>
+				<div class="options">
+					<label>
+						<input type="radio" name="panel-tab" value="filters" bind:group={panelTab} />
+						Filters
+					</label>
+					<label>
+						<input type="radio" name="panel-tab" value="sections" bind:group={panelTab} />
+						Cross-section{#if section}<span class="tab-dot" aria-hidden="true"></span>{/if}
+					</label>
+				</div>
+			</fieldset>
+
+			{#if panelTab === 'filters'}
+				<div class="tab-pane">
+					<Filters {magCounts} {depthCounts} bind:magMin bind:depthRange />
+
+					<label class="switch">
+						<input type="checkbox" role="switch" bind:checked={showFaults} />
+						<span class="track" aria-hidden="true"></span>
+						<span>
+							Faults, trenches and volcanoes
+							<span class="switch-note">Plate boundaries and active volcanic arc</span>
+						</span>
+					</label>
+				</div>
+			{:else}
+				<div class="tab-pane sections" role="group" aria-labelledby="sections-label">
+					<p id="sections-label" class="section-desc">
+						Slice through the crust along a trench to view the sinking tectonic slab from the side.
+					</p>
+					<div class="section-buttons">
+						{#each SECTION_PRESETS as s (s.id)}
+							<button
+								type="button"
+								class="chip"
+								aria-pressed={sectionId === s.id}
+								onclick={() => toggleSection(s.id)}
+							>
+								{s.name}
+							</button>
+						{/each}
+						<button
+							type="button"
+							class="chip"
+							aria-pressed={drawing || sectionId === 'custom'}
+							onclick={() => (drawing ? (drawing = false) : startDrawing())}
+						>
+							{drawing ? 'Cancel drawing' : 'Draw your own'}
+						</button>
+					</div>
+				</div>
+			{/if}
+
+			<details class="credits">
+				<summary>
+					<span>Data sources &amp; notes</span>
+					{#if status === 'error'}
+						<span class="warn">Offline</span>
+					{:else if generated}
+						<span class="meta-time">{formatRelative(generated, now)}</span>
+					{/if}
+				</summary>
+				<div class="credits-body">
+					{#if status === 'error'}
+						<p class="warn" role="status">
+							{errorMessage || "Couldn't load earthquakes."}
+							{#if quakes.length > 0}Showing cached data.{/if}
+						</p>
+					{:else if generated}
+						<p>
+							Updated {formatRelative(generated, now)}; refreshes every
+							{isLongWindow(days) ? '15 minutes' : 'minute'}. Depth shown at 2× scale.
+							{#if origin === 'emsc'}
+								Live from EMSC (no database set up).
+							{/if}
+						</p>
+					{/if}
+					<p>
+						Quakes from
+						<a href="https://www.phivolcs.dost.gov.ph/" target="_blank" rel="noopener noreferrer">
+							PHIVOLCS
+						</a>
+						via
+						<a href="https://www.seismicportal.eu/" target="_blank" rel="noopener noreferrer">
+							EMSC
+						</a>,
+						<a href="https://www.isc.ac.uk/" target="_blank" rel="noopener noreferrer">ISC</a> and
+						<a href="https://earthquake.usgs.gov/" target="_blank" rel="noopener noreferrer">
+							USGS
+						</a>; impact from
+						<a href="https://www.ngdc.noaa.gov/hazel/" target="_blank" rel="noopener noreferrer">
+							NOAA NCEI
+						</a>. Faults from
+						<a
+							href="https://github.com/GEMScienceTools/gem-global-active-faults"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							GEM
+						</a>
+						(CC BY-SA 4.0); coastline from
+						<a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">
+							Natural Earth
+						</a>. Not an official warning service.
+					</p>
+				</div>
+			</details>
+		</aside>
+	</div>
+
+	{#if drawing}
+		<div class="panel draw-banner" role="status">
+			<span>Tap or click point A, then point B on the map.</span>
+			<button type="button" class="link" onclick={() => (drawing = false)}>Cancel</button>
+		</div>
+	{/if}
 
 	<div class="panel dock">
 		<Timeline
+			bind:this={timelineRef}
 			quakes={mapQuakes}
+			{notable}
 			{domain}
 			range={timeRange}
 			bind:playhead
 			bind:playing
+			{holdSlow}
 			onrange={(r) => (timeSelection = r[0] <= domain[0] && r[1] >= domain[1] ? null : r)}
+			onnotable={handlePlaybackNotable}
+			onslowend={handleSlowEnd}
+			onpicknotable={handlePickNotable}
 		/>
 	</div>
 
@@ -530,14 +697,29 @@
 						? 'Show all years (since 1901)'
 						: 'Show 1 year for a fuller picture'}
 				onhover={(id) => (hoveredId = id)}
-				onselect={(id) => (selectedId = id)}
+				onselect={(id) => handleMapSelect(id)}
 				onwiden={() => (days = days === 365 ? 'all' : 365)}
 				onclose={() => (sectionId = null)}
 			/>
 		</aside>
 	{/if}
 
-	{#if selected}
+	{#if activeSpotlight}
+		<aside
+			class="panel detail spotlight-panel"
+			aria-label="Notable earthquake spotlight"
+			aria-live="polite"
+		>
+			<NotableSpotlight
+				event={activeSpotlight.event}
+				fromPlayback={activeSpotlight.fromPlayback}
+				onwatch={handleWatchFootage}
+				onfocus={spotlightQuake ? () => mapRef?.focus(spotlightQuake) : undefined}
+				onhold={(h) => (holdSlow = h)}
+				onclose={closeSpotlight}
+			/>
+		</aside>
+	{:else if selected}
 		<aside class="panel detail" aria-label="Earthquake details">
 			<QuakeDetail quake={selected} onclose={() => (selectedId = null)} />
 		</aside>
@@ -548,10 +730,10 @@
 	main {
 		position: fixed;
 		inset: 0;
-		--xsec-h: 21rem;
-		--dock-h: 7.6rem;
+		--xsec-h: 20rem;
+		--dock-h: 7.4rem;
 		--edge: 0.75rem;
-		--rail-w: 21rem;
+		--rail-w: 19.5rem;
 		/* Room on the right of the timeline for the map's zoom/tilt buttons. */
 		--controls-w: 3.4rem;
 	}
@@ -562,7 +744,7 @@
 		background: var(--panel);
 		border: 1px solid var(--line);
 		border-radius: var(--radius);
-		padding: 1.1rem 1.15rem;
+		padding: 0.95rem 1.05rem;
 		backdrop-filter: blur(14px) saturate(1.2);
 		box-shadow: 0 18px 50px rgb(0 0 0 / 0.45);
 		overflow-y: auto;
@@ -571,27 +753,149 @@
 		scrollbar-color: rgb(255 255 255 / 0.25) transparent;
 	}
 
-	/* The rail: one quiet column of controls, grouped by hairlines rather than boxes. */
-	.rail {
+	.chrome-left {
+		position: absolute;
+		z-index: 2;
 		inset-block-start: max(var(--edge), env(safe-area-inset-top, 0px));
 		inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
-		inline-size: min(var(--rail-w), calc(100vw - 2 * var(--edge)));
+		inline-size: min(var(--rail-w), calc(100dvw - 2 * var(--edge)));
 		max-block-size: calc(100dvh - 2 * var(--edge));
-		display: grid;
-		gap: 1rem;
+		display: flex;
+		flex-direction: column;
+		gap: 0.5rem;
+		pointer-events: none;
 	}
-	.group {
+
+	/* --- Topbar: calm masthead on desktop, single-row header on mobile --- */
+	.topbar {
+		position: static;
+		pointer-events: auto;
+		flex-shrink: 0;
+		padding: 0.8rem 0.95rem;
 		display: grid;
-		gap: 1rem;
-		padding-block-start: 1rem;
-		border-block-start: 1px solid var(--line);
+		gap: 0.5rem;
+		overflow: visible;
+	}
+	.brand {
+		display: grid;
+		gap: 0.2rem;
+		min-inline-size: 0;
+	}
+	h1 {
+		margin: 0;
+		font-size: 1.18rem;
+		font-weight: 640;
+		font-stretch: 118%;
+		letter-spacing: -0.015em;
+		line-height: 1.15;
+		text-wrap: balance;
+	}
+	.summary {
+		margin: 0;
+		color: var(--ink-secondary);
+		font-size: 0.84rem;
+		line-height: 1.35;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.summary strong {
+		color: var(--ink);
+		font-weight: 600;
+	}
+	.updating {
+		color: var(--ink-muted);
+	}
+	.top-actions {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+	}
+	.tool-btn {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		min-block-size: var(--target-size);
+		padding: 0.2rem 0.65rem;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		background: transparent;
+		color: var(--ink-secondary);
+		font: inherit;
+		font-size: 0.82rem;
+		cursor: pointer;
+	}
+	.tool-btn svg {
+		inline-size: 0.98rem;
+		block-size: 0.98rem;
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.5;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+	}
+	.tool-btn[aria-pressed='true'],
+	.tool-btn[aria-expanded='true'] {
+		background: var(--accent-soft);
+		color: var(--ink);
+		border-color: rgb(228 225 216 / 0.45);
+	}
+	@media (hover: hover) {
+		.tool-btn:hover {
+			color: var(--ink);
+			border-color: var(--ink-muted);
+		}
+	}
+	.active-dot {
+		inline-size: 6px;
+		block-size: 6px;
+		border-radius: 50%;
+		background: #fc69ab;
+	}
+
+	/* --- Controls panel: sits below topbar on desktop, slides up as a sheet on mobile --- */
+	.controls-sheet {
+		position: static;
+		pointer-events: auto;
+		min-block-size: 0;
+		display: grid;
+		gap: 0.85rem;
+		align-content: start;
+	}
+	.controls-sheet.desktop-closed {
+		display: none;
+	}
+	.sheet-head {
+		display: none;
+	}
+	.sheet-scrim {
+		display: none;
+	}
+
+	.draw-banner {
+		z-index: 3;
+		inset-block-start: max(var(--edge), env(safe-area-inset-top, 0px));
+		inset-inline-start: 50%;
+		translate: -50% 0;
+		padding: 0.55rem 0.9rem;
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		font-size: 0.84rem;
+		color: var(--ink);
+		overflow: visible;
 	}
 
 	.detail {
-		z-index: 2; /* above the other panels when they overlap on small screens */
+		z-index: 2;
 		inset-block-start: max(var(--edge), env(safe-area-inset-top, 0px));
 		inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
-		inline-size: min(20rem, calc(100vw - 2 * var(--edge)));
+		inline-size: min(20rem, calc(100dvw - 2 * var(--edge)));
+		max-block-size: calc(100dvh - var(--dock-h) - 3 * var(--edge));
+	}
+	.spotlight-panel {
+		inline-size: min(23rem, calc(100dvw - 2 * var(--edge)));
 	}
 
 	/* Timeline dock along the bottom, between the rail and the map controls. */
@@ -600,8 +904,12 @@
 		inset-inline-start: calc(var(--rail-w) + 2 * var(--edge));
 		inset-inline-end: calc(var(--controls-w) + 2 * var(--edge));
 		block-size: var(--dock-h);
-		padding: 0.7rem 0.95rem 0.55rem;
+		padding: 0.65rem 0.9rem 0.5rem;
 		overflow: visible;
+	}
+	.rail-collapsed .dock,
+	.rail-collapsed .xsec {
+		inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
 	}
 
 	/* Cross-section chart sits above the timeline. */
@@ -610,111 +918,173 @@
 		inset-inline-start: calc(var(--rail-w) + 2 * var(--edge));
 		inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
 		max-block-size: var(--xsec-h);
-		padding-block: 0.85rem;
-	}
-	.detail {
-		max-block-size: calc(100dvh - var(--dock-h) - 3 * var(--edge));
+		padding-block: 0.8rem;
 	}
 	.has-section .detail {
 		max-block-size: calc(100dvh - var(--xsec-h) - var(--dock-h) - 4 * var(--edge));
 	}
 
-	/* Medium screens: timeline and chart span the full width; the rail stops above them. */
-	@media (max-width: 60rem) {
+	/* Medium screens: timeline and chart span full width; left rail stops above them. */
+	@media (max-width: 64rem) and (min-width: 48.0625rem) {
 		.dock,
 		.xsec {
 			inset-inline-start: max(var(--edge), env(safe-area-inset-left, 0px));
 		}
-		.rail {
+		.chrome-left {
 			max-block-size: calc(100dvh - var(--dock-h) - 3 * var(--edge));
 		}
-		.has-section .rail {
+		.has-section .chrome-left {
 			max-block-size: calc(100dvh - var(--xsec-h) - var(--dock-h) - 4 * var(--edge));
 		}
 	}
 
-	/* Phones: the rail becomes a compact top sheet, details a bottom sheet. */
-	@media (max-width: 40rem) {
+	/* Mobile & narrow tablets: slim single-row top bar + slide-up bottom sheet controls.
+	   Leaves ~80% of the viewport open for the interactive 3D map. */
+	@media (max-width: 48rem) {
 		main {
 			--edge: 0.5rem;
-			--xsec-h: 17rem;
+			--dock-h: 6.4rem;
+			--xsec-h: 16.5rem;
 		}
-		.rail {
-			max-block-size: 40dvh;
+		.chrome-left {
+			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
 			inline-size: auto;
-			inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
-			padding: 0.9rem 0.95rem;
-			gap: 0.85rem;
+			max-block-size: none;
 		}
-		/* The timeline spans the width; the map's zoom buttons give way (pinch zooms). */
-		.dock {
-			inset-inline-end: max(var(--edge), env(safe-area-inset-right, 0px));
+		.topbar {
+			padding: 0.5rem 0.65rem;
+			grid-template-columns: 1fr auto;
+			align-items: center;
+			gap: 0.4rem;
 		}
-		/* A top sheet has little room: keep the controls, drop the secondary notes. */
 		h1 {
-			font-size: 1.12rem;
+			font-size: 0.92rem;
+			font-stretch: 90%;
+			letter-spacing: -0.02em;
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
 		}
-		.view-note,
-		.switch-note,
-		.rail > .hint {
+		.summary {
+			font-size: 0.78rem;
+		}
+		.summary .period {
 			display: none;
 		}
-		.views label {
-			grid-template-columns: auto 1fr;
+		.top-actions {
+			gap: 0.3rem;
+		}
+		.tool-btn {
+			padding: 0.2rem 0.48rem;
+			font-size: 0.77rem;
+		}
+
+		.draw-banner {
+			inset-block-start: calc(max(var(--edge), env(safe-area-inset-top, 0px)) + 4.1rem);
+			inline-size: calc(100dvw - 2 * var(--edge));
+			justify-content: space-between;
+		}
+
+		.sheet-scrim {
+			display: block;
+			pointer-events: auto;
+			position: fixed;
+			inset: 0;
+			z-index: 3;
+			border: 0;
+			padding: 0;
+			background: rgb(8 9 12 / 0.52);
+			cursor: pointer;
+		}
+		.controls-sheet,
+		.controls-sheet.desktop-closed {
+			display: none;
+		}
+		.controls-sheet.mobile-open {
+			display: grid;
+			position: fixed;
+			z-index: 4;
+			inset-block-start: auto;
+			inset-block-end: max(var(--edge), env(safe-area-inset-bottom, 0px));
+			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
+			inline-size: auto;
+			max-block-size: 74dvh;
+			padding: 0.95rem 1rem 1.05rem;
+			opacity: 1;
+			translate: 0 0;
+			transition:
+				opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+				translate 200ms cubic-bezier(0.22, 1, 0.36, 1);
+		}
+		.sheet-head {
+			display: flex;
+			justify-content: space-between;
 			align-items: center;
-			column-gap: 0.5rem;
-			padding-block: 0.45rem;
 		}
-		.view-icon {
-			inline-size: 2rem;
-			block-size: 1.4rem;
+		.sheet-head h2 {
 			margin: 0;
+			font-size: 0.98rem;
+			font-weight: 620;
 		}
-		.detail {
+
+		.dock {
+			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
+			padding: 0.5rem 0.7rem 0.4rem;
+		}
+		.xsec {
+			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
+		}
+		.detail,
+		.spotlight-panel {
 			inset-block-start: auto;
 			inset-block-end: calc(var(--dock-h) + 2 * var(--edge));
 			inset-inline: max(var(--edge), env(safe-area-inset-left, 0px));
 			inline-size: auto;
-			max-block-size: 40dvh;
+			/* Under half the screen, so the quake it describes stays in view above it. */
+			max-block-size: 46dvh;
 		}
-		/* With a cross-section open, details sit on top of the chart. */
 		.has-section .detail {
 			inset-block-end: calc(var(--xsec-h) + var(--dock-h) + 3 * var(--edge));
-			max-block-size: 30dvh;
+			max-block-size: 36dvh;
 		}
 	}
 
-	/* Masthead: the title set wide, like the title block of a printed chart. */
-	.masthead {
+	@starting-style {
+		@media (max-width: 48rem) {
+			.controls-sheet.mobile-open {
+				opacity: 0;
+				translate: 0 18px;
+			}
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.controls-sheet.mobile-open {
+			translate: none;
+			transition-duration: 80ms;
+		}
+	}
+
+	.icon-close {
 		display: grid;
-		gap: 0.55rem;
-	}
-	h1 {
-		margin: 0;
-		font-size: 1.32rem;
-		font-weight: 640;
-		font-stretch: 122%;
-		letter-spacing: -0.015em;
-		line-height: 1.1;
-		text-wrap: balance;
-	}
-	.summary {
-		margin: 0;
+		place-items: center;
+		min-inline-size: var(--target-size);
+		min-block-size: var(--target-size);
+		padding: 0;
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		background: transparent;
 		color: var(--ink-secondary);
-		font-size: 0.92rem;
-		line-height: 1.5;
-		text-wrap: pretty;
+		cursor: pointer;
 	}
-	.summary strong {
-		color: var(--ink);
-		font-weight: 600;
+	.icon-close svg {
+		inline-size: 1rem;
+		block-size: 1rem;
+		stroke: currentColor;
+		stroke-width: 1.6;
+		stroke-linecap: round;
 	}
-	.updating {
-		display: block;
-		margin-block-start: 0.2rem;
-		color: var(--ink-muted);
-		font-size: 0.82rem;
-	}
+
 	.link {
 		padding: 0;
 		border: 0;
@@ -725,7 +1095,7 @@
 		text-decoration: underline;
 		text-decoration-color: var(--accent);
 		text-decoration-thickness: 1.5px;
-		text-underline-offset: 3px;
+		text-underline-offset: 2px;
 		cursor: pointer;
 	}
 	@media (hover: hover) {
@@ -743,101 +1113,27 @@
 		white-space: nowrap;
 	}
 
-	/* View switch: two tiles with a small drawing of each view. Native radios underneath. */
-	.views {
-		display: grid;
-		grid-template-columns: 1fr 1fr;
-		gap: 0.4rem;
-		margin: 0;
-		padding: 0;
-		border: 0;
-		min-inline-size: 0;
-	}
-	.views label {
-		position: relative;
-		display: grid;
-		gap: 0.1rem;
-		padding: 0.6rem 0.65rem 0.55rem;
-		border-radius: 10px;
-		background: var(--well);
-		box-shadow: inset 0 0 0 1px transparent;
-		cursor: pointer;
-		user-select: none;
-	}
-	.views label:has(input:checked) {
-		background: var(--raised);
-		box-shadow: inset 0 0 0 1px rgb(228 225 216 / 0.55);
-	}
-	.views label:has(input:focus-visible) {
-		outline: 2px solid var(--accent);
-		outline-offset: 2px;
-	}
-	@media (hover: hover) {
-		.views label:hover:not(:has(input:checked)) {
-			background: rgb(255 255 255 / 0.11);
-		}
-	}
-	.views input,
 	.segmented input,
 	.switch input {
 		position: absolute;
 		opacity: 0;
 		pointer-events: none;
 	}
-	.view-icon {
-		inline-size: 2.5rem;
-		block-size: 1.75rem;
-		margin-block-end: 0.25rem;
-		overflow: visible;
-	}
-	.view-icon .plane {
-		fill: rgb(255 255 255 / 0.12);
-		stroke: rgb(255 255 255 / 0.55);
-		stroke-width: 1;
-	}
-	.view-icon .drop {
-		stroke: rgb(255 255 255 / 0.4);
-		stroke-width: 1;
-		stroke-dasharray: 1.5 1.5;
-	}
-	.view-icon .quake {
-		fill: #fc69ab;
-	}
-	.views label:not(:has(input:checked)) .view-icon {
-		opacity: 0.6;
-	}
-	.view-label {
-		font-weight: 600;
-		font-size: 0.92rem;
-	}
-	.view-note {
-		font-size: 0.76rem;
-		line-height: 1.3;
-		color: var(--ink-muted);
-	}
 
-	/* Segmented control built from native radio buttons:
-	   arrow keys, single tab stop and screen-reader semantics come for free. */
+	/* Segmented controls built from native radio buttons. */
 	.segmented {
 		margin: 0;
 		padding: 0;
 		border: 0;
 		min-inline-size: 0;
 	}
-	.segmented legend,
-	.label {
+	.segmented legend {
 		padding: 0;
-		margin: 0 0 0.5rem;
-		font-size: 0.85rem;
+		margin: 0 0 0.4rem;
+		font-size: 0.8rem;
 		font-weight: 600;
-		color: var(--ink);
+		color: var(--ink-secondary);
 	}
-	.aside {
-		font-weight: 400;
-		color: var(--ink-muted);
-		margin-inline-start: 0.3rem;
-	}
-	/* The options sit in their own grid: a <legend> can't be a grid item of its fieldset. */
 	.segmented .options {
 		display: grid;
 		grid-auto-flow: column;
@@ -848,13 +1144,15 @@
 		background: var(--well);
 	}
 	.segmented label {
-		display: grid;
-		place-items: center;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 0.35rem;
 		min-block-size: var(--target-size);
 		padding-inline: 0.3rem;
 		white-space: nowrap;
 		border-radius: 7px;
-		font-size: 0.84rem;
+		font-size: 0.82rem;
 		color: var(--ink-secondary);
 		cursor: pointer;
 		user-select: none;
@@ -873,16 +1171,27 @@
 			color: var(--ink);
 		}
 	}
+	.tab-dot {
+		inline-size: 6px;
+		block-size: 6px;
+		border-radius: 50%;
+		background: #fc69ab;
+	}
 
-	/* On/off switch on a native checkbox (role="switch" so it's announced as one). */
+	.tab-pane {
+		display: grid;
+		gap: 0.9rem;
+	}
+
+	/* On/off switch on a native checkbox (role="switch"). */
 	.switch {
 		display: grid;
 		grid-template-columns: auto 1fr;
 		align-items: start;
-		gap: 0.7rem;
-		padding-block-start: 1rem;
+		gap: 0.65rem;
+		padding-block-start: 0.8rem;
 		border-block-start: 1px solid var(--line);
-		font-size: 0.88rem;
+		font-size: 0.85rem;
 		cursor: pointer;
 		user-select: none;
 	}
@@ -920,31 +1229,16 @@
 	}
 	.switch-note {
 		display: block;
-		font-size: 0.76rem;
+		font-size: 0.75rem;
 		color: var(--ink-muted);
 	}
 
-	.sections {
-		gap: 0;
-	}
-	.camera {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.35rem;
-	}
-	.camera .chip {
-		display: inline-flex;
-		align-items: center;
-		gap: 0.4rem;
-	}
-	.camera svg {
-		inline-size: 1.05rem;
-		block-size: 1.05rem;
-		fill: none;
-		stroke: currentColor;
-		stroke-width: 1.4;
-		stroke-linecap: round;
-		stroke-linejoin: round;
+	.section-desc {
+		margin: 0;
+		font-size: 0.82rem;
+		line-height: 1.45;
+		color: var(--ink-secondary);
+		text-wrap: pretty;
 	}
 	.section-buttons {
 		display: flex;
@@ -974,30 +1268,52 @@
 		}
 	}
 
-	.hint {
-		margin: -0.4rem 0 0;
-		font-size: 0.8rem;
+	/* Secondary credits tucked into native <details> so the panel stays clean. */
+	.credits {
+		padding-block-start: 0.7rem;
+		border-block-start: 1px solid var(--line);
+		font-size: 0.76rem;
 		color: var(--ink-muted);
-		text-wrap: pretty;
 	}
-	.sections .hint {
-		margin-block-start: 0.5rem;
+	.credits summary {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 0.5rem;
+		min-block-size: var(--target-size);
+		cursor: pointer;
+		color: var(--ink-secondary);
+		list-style: none;
 	}
-
-	footer {
+	.credits summary::-webkit-details-marker {
+		display: none;
+	}
+	.credits summary::before {
+		content: '▸';
+		color: var(--ink-muted);
+		font-size: 0.72rem;
+		transition: rotate 140ms ease;
+	}
+	.credits[open] summary::before {
+		rotate: 90deg;
+	}
+	.credits summary > span:first-child {
+		margin-inline-end: auto;
+	}
+	.meta-time {
+		color: var(--ink-muted);
+	}
+	.credits-body {
 		display: grid;
 		gap: 0.35rem;
-		padding-block-start: 1rem;
-		border-block-start: 1px solid var(--line);
-		font-size: 0.75rem;
+		padding-block-start: 0.45rem;
 		line-height: 1.45;
-		color: var(--ink-muted);
 	}
-	footer p {
+	.credits-body p {
 		margin: 0;
 		text-wrap: pretty;
 	}
-	footer a {
+	.credits-body a {
 		color: var(--ink-secondary);
 		text-underline-offset: 2px;
 	}
@@ -1007,7 +1323,8 @@
 
 	@media (prefers-reduced-motion: reduce) {
 		.track,
-		.track::after {
+		.track::after,
+		.credits summary::before {
 			transition: none;
 		}
 	}

@@ -25,31 +25,33 @@
 		magClass,
 		magRadius,
 		MAX_BOUNDS,
+		MAX_BOUNDS_COMPACT,
 		PH_BOUNDS,
 		PH_FIT,
 		prettyRegion,
 		zoomScale
 	} from '#lib/quakes/region.js';
 	import { swathPolygon, type LonLat, type Section } from '#lib/quakes/section.js';
-	import type { MapView, Quake } from '#lib/quakes/types.js';
-	import type { FaultFile, FaultLine } from '#lib/geology/types.js';
+	import type { Quake } from '#lib/quakes/types.js';
+	import type { FaultFile, FaultLine, Volcano } from '#lib/geology/types.js';
 	import { mapStyle } from './style.js';
 
 	interface Props {
 		quakes: Quake[];
-		view: MapView;
 		selectedId: string | null;
 		/** Quake highlighted from elsewhere (e.g. hovering it in the cross-section chart). */
 		hoveredId?: string | null;
+		/** Notable earthquake currently spotlighted during timeline playback. */
+		spotlightQuake?: Quake | null;
 		/** Active cross-section, drawn as a line + swath. */
 		section?: Section | null;
 		/** Ids of quakes inside the section's swath; everything else is dimmed. */
 		inSection?: Set<string> | null;
 		/** When true, the next two map clicks define a new section line. */
 		drawing?: boolean;
-		/** Show active faults and trenches. */
+		/** Show active faults, trenches and volcanoes. */
 		showFaults?: boolean;
-		/** Vertical exaggeration applied to depth in the tilted view. */
+		/** Vertical exaggeration applied to depth in the 3D view. */
 		exaggeration?: number;
 		/**
 		 * Time filter, in ms. Quakes outside `range` are hidden on the GPU, so moving the
@@ -67,20 +69,15 @@
 		 * or key on the map hands control back and sets this to false.
 		 */
 		orbiting?: boolean;
-		/**
-		 * Dive: the camera drops to just above the ground and looks sideways into it, with
-		 * the surface turned see-through, so the quakes hang below like a wall of points.
-		 */
-		diving?: boolean;
 		onselect: (id: string | null) => void;
 		ondraw?: (a: LonLat, b: LonLat) => void;
 	}
 
 	let {
 		quakes,
-		view,
 		selectedId,
 		hoveredId = null,
+		spotlightQuake = null,
 		section = null,
 		inSection = null,
 		drawing = false,
@@ -89,7 +86,6 @@
 		time,
 		play = null,
 		orbiting = $bindable(false),
-		diving = false,
 		onselect,
 		ondraw
 	}: Props = $props();
@@ -167,43 +163,23 @@
 		return duration;
 	}
 
+	/** Default landing pitch: tilted to show underground slabs immediately, no mode needed. */
+	const INITIAL_PITCH = 56;
 	/**
-	 * Camera for each view: flat for the surface; for the underground, tilted and looking
-	 * north along the Philippine Trench, so the plate sinking westward under the islands
-	 * is seen in profile.
+	 * Cap pitch at 76°: still looks steeply under the islands to show 0–650 km slabs,
+	 * while avoiding the horizon projection explosion at 82–85° that makes panning hypersensitive.
 	 */
-	const CAMERA = {
-		map: { pitch: 0, bearing: 0 },
-		depth: { pitch: 60, bearing: 0 }
-	} as const;
-	/**
-	 * The dive: the camera sinks below the surface, among the quakes, looking north from
-	 * under Mindanao so the westward-sinking plate is seen side on.
-	 *
-	 * MapLibre keeps its own camera at or above sea level, so only deck.gl's camera goes
-	 * down: it is lowered by DIVE_DEPTH_M (deck.gl's viewState `position`) while the
-	 * basemap fades out, and deck.gl draws the coastline, faults and trenches overhead
-	 * as the "ceiling". MapLibre's camera still takes the drags, pinches and orbit, and
-	 * deck.gl follows it, just lower down.
-	 */
-	const DIVE = { pitch: 78, bearing: 0 } as const;
-	/** How far the camera sinks, in deck.gl metres (depth is drawn 2×, so ~350 km true). */
-	const DIVE_DEPTH_M = 700_000;
-	/**
-	 * Extra upward tilt for deck.gl's camera once fully down (degrees past MapLibre's pitch),
-	 * so the coastline overhead comes into view. MapLibre stops at 85°; with the basemap
-	 * hidden, deck.gl's camera can look up past the horizon.
-	 */
-	const DIVE_LOOK_UP = 14;
-	/** How long the descent (and the climb back) takes. */
-	const DIVE_MS = 2200;
-	const DIVE_CENTER: [number, number] = [124, 9];
-	/** Dive zoom on a desktop-width map (about 1000 px clear of the panels). */
-	const DIVE_ZOOM = 5.35;
-	/** Orbit speed: one full turn every 80 seconds, slow enough to read the map as it turns. */
-	const ORBIT_DEG_PER_MS = 360 / 80_000;
-	/** Orbiting the flat map, tilt it at least this much so the turn shows depth. */
+	const MAX_PITCH = 76;
+	/** Orbit speed: one full turn every 90 seconds, calm enough to read the map as it turns. */
+	const ORBIT_DEG_PER_MS = 360 / 90_000;
+	/** Orbiting a nearly flat map tilts it gently so the rotation shows 3D depth. */
 	const ORBIT_MIN_PITCH = 45;
+
+	let pitch = $state(INITIAL_PITCH);
+	function smoothstep(a: number, b: number, x: number) {
+		const t = x <= a ? 0 : x >= b ? 1 : (x - a) / (b - a);
+		return t * t * (3 - 2 * t);
+	}
 
 	/**
 	 * What the camera frames. Tilted, things underground appear lower on screen, like
@@ -211,29 +187,36 @@
 	 * for the quakes hanging beneath them.
 	 */
 	function frameBounds(
-		base: [[number, number], [number, number]]
+		base: [[number, number], [number, number]],
+		targetPitch = pitch
 	): [[number, number], [number, number]] {
-		if (view !== 'depth' || diving) return base;
+		if (targetPitch < 15) return base;
 		const [[w, s], [e, n]] = base;
+		// Tilted, the southern edge comes nearer and spreads wider on screen than the fit
+		// allows for. On narrow screens that cut off Mindanao's east coast, so widen the
+		// frame there.
+		const widen = compactScreen() ? (e - w) * 0.14 : 0;
 		return [
-			[w, s - (n - s) * 0.6],
-			[e, n]
+			[w - widen, s - (n - s) * 0.55],
+			[e + widen, n]
 		];
 	}
 
 	/**
-	 * Keep the archipelago clear of the floating panels: the rail on the left on wider
-	 * screens, the top sheet on phones (the 40rem breakpoint in +page.svelte).
+	 * Keep the archipelago clear of the floating panels: the slim left rail on desktop,
+	 * and the compact single-row top bar + bottom timeline dock on phones/tablets.
 	 */
+	/** Phones and narrow tablets (matches the page's 48rem layout breakpoint). */
+	const compactScreen = () => innerWidth <= 768;
+
 	function framePadding() {
-		const phone = innerWidth <= 640;
-		/** The timeline dock along the bottom (about 7.6rem), plus a margin. */
-		const dock = 135;
+		const compact = compactScreen();
+		const dock = compact ? 112 : 132;
 		return {
-			top: phone ? Math.round(innerHeight * 0.42) : 24,
-			right: phone ? 16 : 48,
-			bottom: dock + (!phone && section ? 320 : 16),
-			left: phone ? 16 : 380
+			top: compact ? 76 : 24,
+			right: compact ? 16 : 48,
+			bottom: dock + (!compact && section ? 310 : 16),
+			left: compact ? 16 : 344
 		};
 	}
 
@@ -244,11 +227,13 @@
 			// Load the heavy WebGL libraries only in the browser, after first paint.
 			const [
 				{ Map, NavigationControl, AttributionControl, setWorkerUrl },
+				{ MapView },
 				{ MapboxOverlay },
 				layers,
 				{ DataFilterExtension }
 			] = await Promise.all([
 				import('maplibre-gl'),
+				import('@deck.gl/core'),
 				import('@deck.gl/mapbox'),
 				import('@deck.gl/layers'),
 				import('@deck.gl/extensions')
@@ -261,26 +246,38 @@
 			map = new Map({
 				container,
 				style: mapStyle,
-				bounds: frameBounds(PH_FIT),
-				fitBoundsOptions: { padding: framePadding(), ...CAMERA[view] },
-				maxBounds: MAX_BOUNDS,
-				maxPitch: 85,
+				bounds: frameBounds(PH_FIT, INITIAL_PITCH),
+				fitBoundsOptions: { padding: framePadding(), pitch: INITIAL_PITCH, bearing: 0 },
+				// A phone needs to zoom out further to fit the islands across its narrow width,
+				// and MapLibre won't zoom out past the edges of maxBounds, so both loosen there.
+				maxBounds: compactScreen() ? MAX_BOUNDS_COMPACT : MAX_BOUNDS,
+				minZoom: compactScreen() ? 3.3 : 4.1,
+				maxZoom: 10.5,
+				maxPitch: MAX_PITCH,
+				bearingSnap: 8,
+				clickTolerance: 5,
 				attributionControl: false,
+				// Calm, weighted drag inertia so a short flick never flings the archipelago off-screen.
+				dragPan: { linearity: 0.12, maxSpeed: 360, deceleration: 4600 },
 				// 'linear': a sideways drag turns the map the same way anywhere on screen.
-				// The default 'circular' turns it like a wheel around the centre, which
-				// spins fast and flips direction above vs below the centre.
 				dragRotate: { around: 'center', movement: 'linear' }
 			});
-			// Half MapLibre's default zoom speed for mouse wheels and trackpads: at country
-			// scale one notch was jumping a whole region in or out.
-			map.scrollZoom.setWheelZoomRate(1 / 900);
-			map.scrollZoom.setZoomRate(1 / 200);
+			// Gentle zoom rates for mouse wheels, trackpads, and two-finger mobile pinch gestures.
+			map.scrollZoom.setWheelZoomRate(1 / 1500);
+			map.scrollZoom.setZoomRate(1 / 380);
+			map.touchZoomRotate.setZoomRate(0.65);
+			map.touchZoomRotate.setZoomThreshold(0.22);
 			map.addControl(new NavigationControl({ visualizePitch: true }), 'bottom-right');
 			map.addControl(new AttributionControl({ compact: true }), 'bottom-right');
 			map.on('zoom', () => (zoom = map?.getZoom() ?? zoom));
 
+			// Extend the far clip plane (default farZMultiplier ~1.01 clips deep -600 km
+			// hypocentres at low pitch or close zoom) while staying 100% locked to MapLibre's camera.
+			// MapboxOverlayProps omits DeckProps's ViewsT generic (defaults to null), though
+			// MapboxOverlay._getViews explicitly supports a custom 'mapbox' MapView at runtime.
 			overlay = new MapboxOverlay({
 				interleaved: false,
+				views: new MapView({ id: 'mapbox', nearZMultiplier: 0.05, farZMultiplier: 6 }) as never,
 				pickingRadius: 6, // hit target bigger than the mark
 				layers: [],
 				onClick: (info: PickingInfo) => {
@@ -289,24 +286,30 @@
 				getTooltip: tooltip
 			});
 			map.addControl(overlay);
-			// During a dive deck.gl's camera sits below MapLibre's. Registered after the
-			// overlay's own 'render' handler, which copies MapLibre's camera, so it wins.
-			map.on('render', syncDeckCamera);
+			map.on('pitch', onPitch);
 			map.on('click', onMapClick);
 			map.on('mousemove', (e: MapMouseEvent) => {
 				if (drawing && drawStart) drawCursor = [e.lngLat.lng, e.lngLat.lat];
 			});
-			map.on('load', () => (ready = true));
-			// The compact attribution unfolds itself once the tile sources report their
-			// credits; fold it back behind its (i) button so it doesn't sit across the map.
-			map.once('idle', () =>
-				container
-					.querySelector('.maplibregl-ctrl-attrib.maplibregl-compact-show')
-					?.classList.remove('maplibregl-compact-show')
-			);
+			const foldAttrib = () => {
+				const el = container.querySelector('.maplibregl-ctrl-attrib.maplibregl-compact-show');
+				if (!el) return;
+				el.classList.remove('maplibregl-compact-show');
+				el.removeAttribute('open');
+			};
+			map.on('load', () => {
+				ready = true;
+				onPitch();
+				foldAttrib();
+			});
+			// The compact attribution unfolds itself once tile sources report credits; fold it
+			// behind its (i) button right away so it never peeks behind the timeline dock.
+			foldAttrib();
+			map.once('styledata', foldAttrib);
+			map.once('idle', foldAttrib);
 		})();
 
-		// Faults are a small static file (see scripts/build-geology.ts); the map works without them.
+		// Faults & volcanoes are a small static file (see scripts/build-geology.ts); the map works without them.
 		fetch('/geology/faults.json')
 			.then((r) => (r.ok ? (r.json() as Promise<FaultFile>) : null))
 			.then((g) => {
@@ -320,25 +323,14 @@
 		};
 	});
 
-	/** How far below MapLibre's camera deck.gl's camera is, metres; animated by the dive. */
-	let sunk = 0;
-
-	/** Copy MapLibre's camera to deck.gl, lowered by `sunk`. At 0 the overlay's own copy stands. */
-	function syncDeckCamera() {
-		if (!map || !overlay || sunk === 0) return;
-		const deck = (overlay as unknown as { _deck?: { setProps(p: object): void } })._deck;
-		const { lng, lat } = map.getCenter();
-		deck?.setProps({
-			viewState: {
-				longitude: lng,
-				latitude: lat,
-				zoom: map.getZoom(),
-				bearing: map.getBearing(),
-				pitch: map.getPitch() + DIVE_LOOK_UP * (sunk / DIVE_DEPTH_M),
-				padding: map.getPadding(),
-				position: [0, 0, -sunk]
-			}
-		});
+	function onPitch() {
+		if (!map) return;
+		const p = map.getPitch();
+		// Soften the basemap slightly at steep grazing tilts (64°–76°) so the slabs underneath
+		// read cleanly through the seafloor, while staying locked to the coastline.
+		const graze = smoothstep(64, MAX_PITCH, p);
+		map.getCanvas().style.opacity = String(1 - graze * 0.4);
+		if (Math.abs(p - pitch) > 0.1) pitch = p;
 	}
 
 	/** Two clicks make a section: the first sets A, the second sets B. */
@@ -373,70 +365,29 @@
 		if (ready && overlay) overlay.setProps({ layers });
 	});
 
-	// Reframe the camera when the view or the section changes:
-	// tilted underground, flat on the surface; the whole section if there is one,
-	// otherwise the whole archipelago.
+	// Reframe the camera when the active cross-section changes (or closes).
+	let hadSection = false;
 	$effect(() => {
-		const camera = diving ? DIVE : CAMERA[view];
 		const s = section;
 		if (!ready || !map) return;
-		if (diving && !s) {
-			// Zoom out on narrower screens, one level per halving of the clear width.
-			const pad = framePadding();
-			const clear = Math.max(innerWidth - pad.left - pad.right, 200);
-			map.easeTo({
-				...camera,
-				center: DIVE_CENTER,
-				zoom: Math.max(4, DIVE_ZOOM + Math.log2(clear / 1000)),
-				// Shift the centre clear of the panels (padding would stick to the camera).
-				offset: [(pad.left - pad.right) / 2, (pad.top - pad.bottom) / 2],
-				duration: cameraMove(DIVE_MS)
-			});
-			return;
-		}
+		if (!s && !hadSection) return;
+		hadSection = !!s;
+		const targetPitch = s ? Math.min(map.getPitch(), 62) : map.getPitch();
 		const bounds: [[number, number], [number, number]] = s
 			? [
 					[Math.min(s.a[0], s.b[0]) - 1, Math.min(s.a[1], s.b[1]) - 1.5],
 					[Math.max(s.a[0], s.b[0]) + 1, Math.max(s.a[1], s.b[1]) + 1.5]
 				]
 			: PH_FIT;
-		map.fitBounds(frameBounds(bounds), {
-			...camera,
+		map.fitBounds(frameBounds(bounds, targetPitch), {
+			pitch: targetPitch,
 			padding: framePadding(),
-			duration: cameraMove(1100)
+			duration: cameraMove(1000)
 		});
 	});
 
-	// Diving: sink deck.gl's camera (eased, alongside MapLibre's own camera move) and fade
-	// the basemap out, since it can't be drawn from below.
-	$effect(() => {
-		const target = diving ? DIVE_DEPTH_M : 0;
-		if (!ready || !map) return;
-		const m = map;
-		m.getCanvas().style.opacity = diving ? '0' : '1';
-		const from = sunk;
-		const duration = reducedMotion() ? 0 : DIVE_MS;
-		const start = performance.now();
-		let frame = 0;
-		const step = (now: number) => {
-			const k = duration ? Math.min((now - start) / duration, 1) : 1;
-			const eased = k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2;
-			sunk = from + (target - from) * eased;
-			if (k < 1) {
-				syncDeckCamera();
-				frame = requestAnimationFrame(step);
-			} else {
-				// Back at the surface the overlay's own camera copy takes over on the next render.
-				syncDeckCamera();
-				m.triggerRepaint();
-			}
-		};
-		frame = requestAnimationFrame(step);
-		return () => cancelAnimationFrame(frame);
-	});
-
 	// Orbit: turn the camera a little every frame. Frames are skipped while a planned camera
-	// move (reframing, a dive) is still running, so the two never fight.
+	// move (reframing, focusing a quake) is still running, so the two never fight.
 	$effect(() => {
 		if (!ready || !map || !orbiting) return;
 		const m = map;
@@ -479,11 +430,15 @@
 		// Read every reactive input up front so the effect above tracks them.
 		const data = sorted;
 		const strong = big;
-		const under = diving;
-		const tilted = view === 'depth';
+		const currentPitch = pitch;
+		const flat = currentPitch < 1;
+		const tilted = !flat;
+		const tiltAlpha = smoothstep(1, 14, currentPitch);
+		const dropAlpha = tiltAlpha * (1 - smoothstep(70, MAX_PITCH, currentPitch) * 0.65);
 		const exag = exaggeration;
 		const selected = selectedId;
 		const hovered = hoveredId;
+		const spotlight = spotlightQuake;
 		const active = section;
 		const inside = inSection;
 		const start = drawStart;
@@ -515,10 +470,11 @@
 		};
 
 		// deck.gl works in metres; depth is km below the surface, so z is negative.
+		// Constant across 1°–85° so tilting never re-uploads 75,000+ positions.
 		const zOf = (depthKm: number) => (tilted ? -depthKm * 1000 * exag : 0);
 		const layers: Layer[] = [];
 
-		if (tilted) {
+		if (tiltAlpha > 0.01) {
 			// The underground "volume": reference planes at the depth-class boundaries,
 			// tied together by corner posts, so depth reads as a place, not just a number.
 			const { minLon: w, maxLon: e, minLat: s, maxLat: n } = PH_BOUNDS;
@@ -527,11 +483,12 @@
 				new PathLayer<[number, number, number][]>({
 					id: 'depth-planes',
 					data: DEPTH_PLANES.map((d) => plane(zOf(d))),
+					opacity: tiltAlpha,
 					getPath: (p) => p,
-					getColor: [...GRID, under ? 120 : 70],
+					getColor: [...GRID, 85],
 					getWidth: 1,
 					widthUnits: 'pixels',
-					updateTriggers: { getPath: exag, getColor: under }
+					updateTriggers: { getPath: exag }
 				}),
 				new PathLayer<[number, number, number][]>({
 					id: 'depth-posts',
@@ -544,6 +501,7 @@
 						[lon, lat, 0],
 						[lon, lat, floor]
 					]),
+					opacity: tiltAlpha,
 					getPath: (p) => p,
 					getColor: [...GRID, 55],
 					getWidth: 1,
@@ -553,6 +511,7 @@
 				new TextLayer<number>({
 					id: 'depth-plane-labels',
 					data: DEPTH_PLANES,
+					opacity: tiltAlpha,
 					getPosition: (d) => [w, s, zOf(d)],
 					getText: (d) => `${d} km`,
 					getSize: 11,
@@ -563,43 +522,6 @@
 					updateTriggers: { getPosition: exag }
 				})
 			);
-		}
-
-		if (under) {
-			// The ceiling: with the basemap gone, deck.gl draws the surface itself, as the
-			// coastline and the edge of the quake box, so you can tell where you are.
-			layers.push(
-				new PathLayer<[number, number, number][]>({
-					id: 'surface-edge',
-					data: [plane(0)],
-					getPath: (p) => p,
-					getColor: [...GRID, 150],
-					getWidth: 1,
-					widthUnits: 'pixels'
-				}),
-				new TextLayer<number>({
-					id: 'surface-label',
-					data: [0],
-					getPosition: () => [PH_BOUNDS.minLon, PH_BOUNDS.minLat, 0],
-					getText: () => 'Surface',
-					getSize: 11,
-					getColor: [...GRID, 220],
-					getTextAnchor: 'end',
-					getPixelOffset: [-8, 0],
-					fontFamily: FONT
-				})
-			);
-			if (geology?.coast)
-				layers.push(
-					new PathLayer<[number, number][]>({
-						id: 'coast',
-						data: geology.coast,
-						getPath: (p) => p,
-						getColor: [...INK, 120],
-						getWidth: 1,
-						widthUnits: 'pixels'
-					})
-				);
 		}
 
 		if (geo) {
@@ -639,6 +561,24 @@
 					fontSettings: { sdf: true }
 				})
 			);
+			if (geo.volcanoes?.length) {
+				layers.push(
+					new TextLayer<Volcano>({
+						id: 'volcanoes',
+						data: geo.volcanoes,
+						pickable: !drawing,
+						characterSet: ['▲'],
+						getPosition: (v) => [v.at[0], v.at[1], 0],
+						getText: () => '▲',
+						getSize: 11,
+						getColor: [235, 198, 146, 230],
+						outlineWidth: 2,
+						outlineColor: [...SURFACE, 240],
+						fontFamily: 'system-ui, sans-serif',
+						fontSettings: { sdf: true }
+					})
+				);
+			}
 		}
 
 		if (active) {
@@ -705,13 +645,14 @@
 			);
 		}
 
-		if (tilted && !under) {
+		if (dropAlpha > 0.01) {
 			// Faint "drop lines" tie each underground quake to its spot on the surface.
-			// Not when diving: from below, thousands of them read as a haze.
+			// Faded via layer-level opacity (single GPU uniform) as the camera dives underground.
 			layers.push(
 				new LineLayer<Quake>({
 					id: 'drop-lines',
 					data,
+					opacity: dropAlpha,
 					getSourcePosition: (q) => [q.lon, q.lat, 0],
 					getTargetPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
 					getColor: (q) => [...GRID, !inside || inside.has(q.id) ? (dense ? 14 : 30) : 8],
@@ -819,6 +760,48 @@
 			);
 		}
 
+		// Spotlight beacon for notable earthquakes triggered during timeline playback:
+		// bright double ring + surface tether so you locate the hypocentre immediately.
+		if (spotlight) {
+			if (tilted && spotlight.depth > 0) {
+				layers.push(
+					new LineLayer<Quake>({
+						id: 'spotlight-tether',
+						data: [spotlight],
+						getSourcePosition: (q) => [q.lon, q.lat, 0],
+						getTargetPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
+						getColor: [...INK, 180],
+						getWidth: 1.5,
+						widthUnits: 'pixels',
+						updateTriggers: { getTargetPosition: [tilted, exag] }
+					})
+				);
+			}
+			// Chalk, not a magnitude colour, on a dark halo: it marks a UI state, and has to
+			// stand out even among thousands of pink dots in the full history.
+			const ring = (id: string, extra: number, color: number[], width: number) =>
+				new ScatterplotLayer<Quake>({
+					id,
+					data: [spotlight],
+					billboard: tilted,
+					filled: false,
+					stroked: true,
+					radiusUnits: 'pixels',
+					lineWidthUnits: 'pixels',
+					getPosition: (q) => [q.lon, q.lat, zOf(q.depth)],
+					getRadius: (q) => magRadius(q.mag) * sizeScale + extra,
+					getLineColor: color as [number, number, number, number],
+					getLineWidth: width,
+					// Always on top: nearer dots must not hide the marker of what's being shown.
+					parameters: { depthCompare: 'always' },
+					updateTriggers: { getPosition: [tilted, exag], getRadius: sizeScale }
+				});
+			layers.push(
+				ring('spotlight-halo', 10, [...SURFACE, 220], 5),
+				ring('spotlight-ring', 10, [...ACCENT, 255], 2)
+			);
+		}
+
 		// Selected / hovered quakes get a ring in a separate tiny layer. Putting the
 		// ring into the main layer would make deck.gl recompute colours for every quake
 		// (tens of thousands) on each hover; this way only one or two points change.
@@ -839,6 +822,7 @@
 					getRadius: (q) => magRadius(q.mag) * sizeScale + 3,
 					getLineColor: [...INK, 255],
 					getLineWidth: (q) => (q.id === selected ? 2 : 1.5),
+					parameters: { depthCompare: 'always' },
 					updateTriggers: {
 						getPosition: [tilted, exag],
 						getRadius: sizeScale,
@@ -904,16 +888,32 @@
 				style: TOOLTIP_STYLE
 			};
 		}
+		if (layer?.id === 'volcanoes') {
+			const v = object as Volcano;
+			return {
+				html: `<strong>${escapeHtml(v.name)}</strong> · active volcano<br>${v.elevationM.toLocaleString()} m, ${escapeHtml(v.province)}`,
+				style: TOOLTIP_STYLE
+			};
+		}
 		return null;
 	}
 
 	/** Centre the camera on one quake (used when a quake is selected from a list or chart). */
 	export function focus(q: Quake) {
 		if (!map) return;
-		// In the underground view the dot hangs far below its surface point, so zooming in
-		// would push it off-screen. Only pan there; zoom in on the flat map.
-		const zoom = view === 'depth' ? map.getZoom() : Math.max(map.getZoom(), 6.5);
-		map.easeTo({ center: [q.lon, q.lat], zoom, duration: cameraMove(800) });
+		// When tilted the dot hangs below its surface point, so zooming in too tightly
+		// pushes it off-screen. Only zoom in closely on a flat map.
+		const compact = compactScreen();
+		// On phones the quake's card rises from the bottom, so bring the quake to the upper
+		// part of the map instead of the middle, where the card would hide it. Zoom in a
+		// step too: zoomed all the way out, the map's bounds won't let the camera move far
+		// enough to do that, and a closer look suits the small screen.
+		const targetZoom =
+			map.getPitch() >= 15
+				? Math.max(map.getZoom(), compact ? 5.4 : 0)
+				: Math.max(map.getZoom(), 6.5);
+		const offset: [number, number] = compact ? [0, -Math.round(innerHeight * 0.24)] : [0, 0];
+		map.easeTo({ center: [q.lon, q.lat], zoom: targetZoom, offset, duration: cameraMove(800) });
 	}
 </script>
 
@@ -932,14 +932,5 @@
 		/* deck.gl draws into MapLibre's control container (z-index 2). Without its own
 		   stacking context, that would put the quake dots above the page's panels. */
 		isolation: isolate;
-	}
-	/* The basemap fades out as the camera dives below it, and back in on the way up. */
-	.map :global(.maplibregl-canvas) {
-		transition: opacity 1.4s ease;
-	}
-	@media (prefers-reduced-motion: reduce) {
-		.map :global(.maplibregl-canvas) {
-			transition: none;
-		}
 	}
 </style>

@@ -85,14 +85,14 @@ body {
 .maplibregl-ctrl-attrib a {
 	color: var(--ink-secondary) !important;
 }
-/* Phones: the timeline spans the bottom, so the zoom buttons go (pinch zooms) and the
-   attribution sits above the timeline. --dock-h and --edge come from the page. */
-@media (max-width: 40rem) {
+/* Phones and narrow tablets: the timeline spans the bottom, so the zoom buttons go
+   (pinch zooms) and the attribution sits above the timeline. */
+@media (max-width: 48rem) {
 	.maplibregl-ctrl-bottom-right .maplibregl-ctrl-group {
 		display: none;
 	}
 	.maplibregl-ctrl-bottom-right {
-		margin-block-end: calc(var(--dock-h, 7.6rem) + var(--edge, 0.5rem));
+		margin-block-end: calc(var(--dock-h, 6.4rem) + var(--edge, 0.5rem));
 	}
 }
 .maplibregl-ctrl-attrib-button {

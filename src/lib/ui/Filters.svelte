@@ -224,7 +224,7 @@
 
 	.classes {
 		display: grid;
-		grid-template-columns: repeat(5, 1fr);
+		grid-template-columns: 1.3fr repeat(4, 1fr);
 		gap: 0.25rem;
 		margin: 0;
 		padding: 0;

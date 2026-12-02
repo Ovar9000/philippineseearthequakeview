@@ -17,10 +17,16 @@ export const PH_FIT: [[number, number], [number, number]] = [
 	[PH_BOUNDS.maxLon, PH_BOUNDS.maxLat]
 ];
 
-/** How far the camera may wander: the archipelago plus its neighbouring seas, no further. */
+/** How far the camera may wander: the archipelago plus its immediate seas, no further. */
 export const MAX_BOUNDS: [[number, number], [number, number]] = [
-	[106, -4],
-	[139, 29]
+	[112, 0.5],
+	[133.5, 24.5]
+];
+
+/** The same on phones: a little more sea around it, so the whole archipelago fits the narrow screen. */
+export const MAX_BOUNDS_COMPACT: [[number, number], [number, number]] = [
+	[108, -3],
+	[137.5, 27.5]
 ];
 
 export interface DepthBand {
@@ -135,9 +141,11 @@ export function zoomScale(zoom: number): number {
 	return Math.min(2, Math.max(1, 1 + (zoom - 6.5) * 0.3));
 }
 
-/** Agency codes seen in the EMSC and USGS feeds for this region. */
+/** Agency codes seen in the EMSC, ISC and USGS feeds for this region. */
 const AGENCIES: Record<string, string> = {
 	PIVS: 'PHIVOLCS',
+	MAN: 'PHIVOLCS (via ISC)',
+	ISC: 'ISC Reviewed',
 	NEIC: 'USGS NEIC',
 	EMSC: 'EMSC',
 	BMKG: 'BMKG (Indonesia)',

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { agencyName, depthBand, magClass, prettyRegion } from '#lib/quakes/region.js';
 	import { formatCoord, formatPht, formatRelative } from '#lib/quakes/format.js';
+	import { fetchUsgsImpact, formatMmi, type UsgsImpactDetail } from '#lib/quakes/notable.js';
 	import type { Quake } from '#lib/quakes/types.js';
 
 	let { quake, onclose }: { quake: Quake; onclose: () => void } = $props();
@@ -11,21 +12,43 @@
 	const GAUGE_KM = 700;
 	const pct = (km: number) => `${(Math.min(km, GAUGE_KM) / GAUGE_KM) * 100}%`;
 
+	const sourceInfo = $derived({
+		kind: quake.source.slice(0, quake.source.indexOf(':')),
+		id: quake.source.slice(quake.source.indexOf(':') + 1)
+	});
+
+	/** Live USGS ShakeMap/PAGER/DYFI enrichment for USGS-sourced events. */
+	let impact = $state<UsgsImpactDetail | null>(null);
+	$effect(() => {
+		const { kind, id } = sourceInfo;
+		impact = null;
+		if (kind !== 'usgs' || !id) return;
+		let cancelled = false;
+		fetchUsgsImpact(id).then((d) => {
+			if (!cancelled) impact = d;
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+
 	/** The agency's own page for the record we're showing. */
 	const link = $derived.by(() => {
-		const [source, id] = [
-			quake.source.slice(0, quake.source.indexOf(':')),
-			quake.source.slice(quake.source.indexOf(':') + 1)
-		];
-		if (source === 'emsc')
+		const { kind, id } = sourceInfo;
+		if (kind === 'emsc')
 			return {
 				href: `https://www.seismicportal.eu/eventdetails.html?unid=${encodeURIComponent(id)}`,
 				label: 'Event details on EMSC'
 			};
-		if (source === 'usgs')
+		if (kind === 'usgs')
 			return {
 				href: `https://earthquake.usgs.gov/earthquakes/eventpage/${encodeURIComponent(id)}`,
 				label: 'Event page on USGS'
+			};
+		if (kind === 'isc')
+			return {
+				href: `https://www.isc.ac.uk/cgi-bin/web-db-run?event_id=${encodeURIComponent(id)}&out_format=ISF2&request=COMPREHENSIVE`,
+				label: 'Bulletin on ISC'
 			};
 		return null;
 	});
@@ -86,6 +109,24 @@
 			<dt>Source</dt>
 			<dd>{agencyName(quake.author)}</dd>
 		</div>
+		{#if impact?.mmi}
+			<div>
+				<dt>Intensity</dt>
+				<dd>{formatMmi(impact.mmi)}</dd>
+			</div>
+		{/if}
+		{#if impact?.felt && impact.felt > 0}
+			<div>
+				<dt>Felt</dt>
+				<dd>{impact.felt.toLocaleString()} reports</dd>
+			</div>
+		{/if}
+		{#if impact?.tsunami}
+			<div>
+				<dt>Tsunami</dt>
+				<dd>Alert / event flagged</dd>
+			</div>
+		{/if}
 	</dl>
 
 	{#if link}
