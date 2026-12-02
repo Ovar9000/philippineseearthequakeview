@@ -88,7 +88,7 @@ Catalogues contain mistakes and placeholders, and this site shows them as publis
 | [`migrations/0001_quakes.sql`](migrations/0001_quakes.sql)                                 | The database tables: `quakes`, `quake_sources`, `ingest_state`.             |
 | [`src/lib/quakes/merge.ts`](src/lib/quakes/merge.ts)                                       | Duplicate detection and which agency's record to show.                      |
 | [`src/lib/sources/emsc.ts`](src/lib/sources/emsc.ts), [`usgs.ts`](src/lib/sources/usgs.ts) | Fetch each agency's GeoJSON and turn it into plain records.                 |
-| [`scripts/import-history.ts`](scripts/import-history.ts)                                   | One-off history import → `data/import.sql`.                                 |
+| [`scripts/import-history.ts`](scripts/import-history.ts)                                   | One-off history import → `data/import.sql` (or day-sized parts).            |
 | [`src/worker/ingest.ts`](src/worker/ingest.ts)                                             | The scheduled Worker.                                                       |
 | [`src/lib/server/store.ts`](src/lib/server/store.ts)                                       | D1 queries for reading and saving.                                          |
 | [`src/routes/api/quakes/+server.ts`](src/routes/api/quakes/+server.ts)                     | `GET /api/quakes?days=1\|7\|30\|365`. Database, or EMSC live as a fallback. |
@@ -146,9 +146,22 @@ bunx wrangler login
 bunx wrangler d1 create quake-atlas   # paste the printed database_id into wrangler.jsonc AND wrangler.ingest.jsonc
 bun run db:migrate:remote
 bun run db:history && bun run db:import:remote
-bun run build && bunx wrangler deploy  # the site
+bun run build && bunx wrangler deploy  # the site (or connect the GitHub repo to Workers Builds)
 bun run ingest:deploy                  # the scheduled updater
 ```
+
+**On the Workers Free plan, split the history import.** D1 counts every index entry as a row written, so each quake and each source link costs 3 writes, and the full catalogue costs about 290,000. The free plan allows 100,000 writes a day; going over makes D1 refuse queries until 00:00 UTC, which takes the site down. Instead of `db:history && db:import:remote`, run:
+
+```sh
+bun scripts/import-history.ts --max-writes 90000   # writes data/import-1.sql … import-4.sql, newest first
+bunx wrangler d1 execute DB --remote --file data/import-1.sql   # day 1: the last ~3 years
+bunx wrangler d1 execute DB --remote --file data/import-2.sql   # day 2, after 00:00 UTC (08:00 in Manila)
+# …one part per day until the last
+```
+
+Part 1 clears the catalogue and sets the ingest cursor, so deploy the ingest Worker after it. Later parts only add older quakes (`INSERT OR IGNORE`, in case the ingest Worker already stored a revised old event). The 90,000 budget leaves room for the ingest Worker's own writes that day. On the paid plan, skip all this and import in one go.
+
+**Git repository format.** Workers Builds could not clone this project while its GitHub repository used the SHA-256 object format ("error occurred while fetching repository"). Create the repository with the default (SHA-1) format.
 
 To use **Cloudflare Pages** for the site instead, replace the `main` and `assets` entries in `wrangler.jsonc` with `"pages_build_output_dir": ".svelte-kit/cloudflare"`, keep the `d1_databases` entry, and connect the GitHub repo in the Pages dashboard with build command `bun run build`. The ingest Worker still deploys separately with `bun run ingest:deploy`.
 
