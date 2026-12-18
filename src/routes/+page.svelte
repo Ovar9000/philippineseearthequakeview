@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
+	import type { PageProps } from './$types';
 	import QuakeMap from '#lib/map/QuakeMap.svelte';
 	import Filters from '#lib/ui/Filters.svelte';
 	import Timeline from '#lib/ui/Timeline.svelte';
@@ -84,12 +85,18 @@
 	);
 	let holdSlow = $state(false);
 
+	let { data }: PageProps = $props();
+
+	const ssrFeed = untrack(() => data.initialFeed);
+	const initialQuakes = ssrFeed ? fromColumns(ssrFeed.columns) : [];
+
 	// $state.raw: the array is replaced wholesale on each refresh, never mutated,
 	// so skip Svelte's deep proxy (which would be slow for thousands of rows).
-	let quakes = $state.raw<Quake[]>([]);
-	let status = $state<'loading' | 'ok' | 'error'>('loading');
-	let generated = $state(0);
-	let now = $state(Date.now());
+	let quakes = $state.raw<Quake[]>(initialQuakes);
+	let status = $state<'loading' | 'ok' | 'error'>(ssrFeed ? 'ok' : 'loading');
+	let generated = $state(ssrFeed?.generated ?? 0);
+	let now = $state(ssrFeed?.generated ?? Date.now());
+	let usedInitialFeed = Boolean(ssrFeed);
 
 	let mapRef: ReturnType<typeof QuakeMap> | undefined = $state();
 	let timelineRef: ReturnType<typeof Timeline> | undefined = $state();
@@ -100,7 +107,8 @@
 		sync();
 		mq.addEventListener('change', sync);
 
-		fetch('/data/notable.json')
+		// Low-priority fetch: notable events are only needed for timeline markers & playback spotlights.
+		fetch('/data/notable.json', { priority: 'low' } as RequestInit)
 			.then((r) => (r.ok ? (r.json() as Promise<NotableFile>) : null))
 			.then((file) => {
 				if (file?.events) notable = file.events;
@@ -255,7 +263,7 @@
 	}
 
 	let controller: AbortController | undefined;
-	let origin = $state<QuakeFeed['origin'] | null>(null);
+	let origin = $state<QuakeFeed['origin'] | null>(ssrFeed?.origin ?? null);
 	let errorMessage = $state('');
 	/** While loading full history: how many decades have arrived. */
 	let progress = $state<{ done: number; total: number } | null>(null);
@@ -282,22 +290,33 @@
 		const { signal } = controller;
 		try {
 			if (d === 'all') {
-				// Full history: one cacheable request per decade, newest first, shown as each arrives.
+				// Full history: one cacheable request per decade, newest first.
+				// Coalesce rapid arrivals (~70 ms) so we don't re-sort & re-upload GPU buffers
+				// 13 separate times when cached decades finish within milliseconds of each other.
 				const wanted = refresh ? [currentDecade()] : decadesNewestFirst();
 				if (!refresh) {
 					decades = new Map();
 					progress = { done: 0, total: wanted.length };
 				}
+				let flushTimer: ReturnType<typeof setTimeout> | null = null;
+				const flush = () => {
+					if (flushTimer) {
+						clearTimeout(flushTimer);
+						flushTimer = null;
+					}
+					if (!signal.aborted) quakes = flattenDecades();
+				};
 				await Promise.all(
 					wanted.map(async (decade) => {
 						const feed = await getFeed(`/api/history/${decade}`, signal);
 						decades.set(decade, fromColumns(feed.columns));
-						quakes = flattenDecades();
 						generated = feed.generated;
 						origin = feed.origin;
 						if (progress) progress = { ...progress, done: progress.done + 1 };
+						if (!flushTimer) flushTimer = setTimeout(flush, 70);
 					})
 				);
+				flush();
 				progress = null;
 			} else {
 				const feed = await getFeed(`/api/quakes?days=${d}`, signal);
@@ -318,13 +337,18 @@
 	// Load when the time window changes, then refresh while the tab is visible.
 	$effect(() => {
 		const d = days;
-		status = 'loading';
-		timeSelection = null;
-		playing = false;
-		playhead = null;
-		spotlight = null;
-		holdSlow = false;
-		load(d);
+		const skipInitial = usedInitialFeed && d === 30;
+		if (skipInitial) {
+			usedInitialFeed = false;
+		} else {
+			status = 'loading';
+			timeSelection = null;
+			playing = false;
+			playhead = null;
+			spotlight = null;
+			holdSlow = false;
+			load(d);
+		}
 
 		const every = refreshMs(d);
 		const timer = setInterval(() => {

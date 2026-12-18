@@ -18,6 +18,8 @@
 		"format": "prettier --write .",
 		"gen": "wrangler types --include-main-module=false",
 		"test": "bun test",
+		"eval": "bun scripts/eval/showcase.ts --url https://earthquake.masba.tech --runs 3",
+		"deploy:pages": "bun run build && wrangler pages deploy .svelte-kit/cloudflare --project-name philippine-earthquake-atlas --branch main",
 		"db:migrate": "wrangler d1 migrations apply DB --local",
 		"db:migrate:remote": "wrangler d1 migrations apply DB --remote",
 		"db:history": "bun scripts/import-history.ts",
@@ -44,10 +46,6 @@
 		"wrangler": "^4.162.0"
 	},
 	"dependencies": {
-		"@deck.gl/core": "^9.4.2",
-		"@deck.gl/extensions": "9.4.2",
-		"@deck.gl/layers": "^9.4.2",
-		"@deck.gl/mapbox": "^9.4.2",
 		"@fontsource-variable/archivo": "^5.3.0",
 		"maplibre-gl": "^6.20.0"
 	}

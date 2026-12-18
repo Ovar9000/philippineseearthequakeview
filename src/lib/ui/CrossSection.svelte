@@ -93,30 +93,63 @@
 	}
 
 	// Dots: redrawn only when the data or the chart size changes.
+	// Batched by magnitude class (small → big) so thousands of dots take 5 draw calls
+	// instead of N individual beginPath/fill/stroke cycles, with identical visual output.
 	$effect(() => {
 		const order = drawOrder;
 		const w = width;
 		void maxDepth; // re-run when the depth scale changes
 		const ctx = dotsCanvas && prepare(dotsCanvas, w);
-		if (!ctx) return;
+		if (!ctx || order.length === 0) return;
+
+		const xScale = plotW / length;
+		const yScale = plotH / maxDepth;
+		const scale = dotScale;
+		const TAU = Math.PI * 2;
+
 		ctx.lineWidth = 1;
 		ctx.strokeStyle = '#0e0f12'; // surface ring, so overlapping dots stay separable
-		for (const p of order) {
+
+		// Group contiguous runs of identical magnitude class (order is already sorted by mag).
+		let i = 0;
+		while (i < order.length) {
+			const cls = magClass(order[i].quake.mag);
+			let end = i + 1;
+			while (end < order.length && magClass(order[end].quake.mag) === cls) end++;
+
 			ctx.beginPath();
-			ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag), 0, Math.PI * 2);
+			for (let j = i; j < end; j++) {
+				const p = order[j];
+				const cx = M.left + p.along * xScale;
+				const cy = M.top + p.quake.depth * yScale;
+				const r = Math.max(2, magRadius(p.quake.mag) * scale);
+				ctx.moveTo(cx + r, cy);
+				ctx.arc(cx, cy, r, 0, TAU);
+			}
 			ctx.globalAlpha = 0.95;
-			ctx.fillStyle = magClass(p.quake.mag).hex;
+			ctx.fillStyle = cls.hex;
 			ctx.fill();
 			ctx.globalAlpha = 1;
 			ctx.stroke();
-			if (p.quake.mag >= BIG_MAG) {
-				// Light ring for the strongest quakes, as on the map.
-				ctx.beginPath();
-				ctx.arc(x(p.along), y(p.quake.depth), dotRadius(p.quake.mag) + 1.5, 0, Math.PI * 2);
-				ctx.strokeStyle = 'rgb(236 235 230 / 0.7)';
-				ctx.stroke();
-				ctx.strokeStyle = '#0e0f12';
-			}
+
+			i = end;
+		}
+
+		// Light ring for the strongest quakes (M6+), batched in one path.
+		let hasBig = false;
+		ctx.beginPath();
+		for (let j = order.length - 1; j >= 0 && order[j].quake.mag >= BIG_MAG; j--) {
+			const p = order[j];
+			const cx = M.left + p.along * xScale;
+			const cy = M.top + p.quake.depth * yScale;
+			const r = Math.max(2, magRadius(p.quake.mag) * scale) + 1.5;
+			ctx.moveTo(cx + r, cy);
+			ctx.arc(cx, cy, r, 0, TAU);
+			hasBig = true;
+		}
+		if (hasBig) {
+			ctx.strokeStyle = 'rgb(236 235 230 / 0.7)';
+			ctx.stroke();
 		}
 	});
 

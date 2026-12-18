@@ -8,6 +8,7 @@
  * - Everything outside the Philippine focus box is dimmed behind a thin "neatline",
  *   the frame printed maps put around their subject area.
  */
+import type { Feature, FeatureCollection } from 'geojson';
 import type { StyleSpecification } from 'maplibre-gl';
 import { PH_BOUNDS } from '#lib/quakes/region.js';
 
@@ -54,7 +55,7 @@ const rect = (w: number, s: number, e: number, n: number) => [
  * Dimming outside the focus box, as three rings that get darker with distance.
  * Fill layers can't blur, so stepping the opacity is how the edge stays soft.
  */
-function maskRing(inset: number, outset: number | null, opacity: number): GeoJSON.Feature {
+function maskRing(inset: number, outset: number | null, opacity: number): Feature {
 	const inner = rect(FOCUS.w - inset, FOCUS.s - inset, FOCUS.e + inset, FOCUS.n + inset).reverse();
 	const outer =
 		outset === null
@@ -67,19 +68,19 @@ function maskRing(inset: number, outset: number | null, opacity: number): GeoJSO
 	};
 }
 
-const mask: GeoJSON.FeatureCollection = {
+const mask: FeatureCollection = {
 	type: 'FeatureCollection',
 	features: [maskRing(0, 1.2, 0.35), maskRing(1.2, 3, 0.55), maskRing(3, null, 0.72)]
 };
 
-const neatline: GeoJSON.Feature = {
+const neatline: Feature = {
 	type: 'Feature',
 	properties: {},
 	geometry: { type: 'LineString', coordinates: rect(FOCUS.w, FOCUS.s, FOCUS.e, FOCUS.n) }
 };
 
 /** Degree ticks along the neatline's west and south edges, like a printed chart. */
-const ticks: GeoJSON.FeatureCollection = {
+const ticks: FeatureCollection = {
 	type: 'FeatureCollection',
 	features: [
 		...[116, 118, 120, 122, 124, 126, 128].map((lon) => ({
@@ -101,168 +102,177 @@ const ITALIC_FONT = ['Noto Sans Italic'];
 export const ATTRIBUTION_TERRAIN =
 	'<a href="https://github.com/tilezen/joerd/blob/master/docs/attribution.md" target="_blank" rel="noopener noreferrer">Terrain: Mapzen / AWS (SRTM, GMTED, ETOPO1 and others)</a>';
 
-export const mapStyle: StyleSpecification = {
-	version: 8,
-	glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
-	sources: {
-		openmaptiles: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-		dem: {
-			type: 'raster-dem',
-			// Terrarium-encoded elevation incl. bathymetry, free and CORS-enabled (AWS Open Data).
-			tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
-			encoding: 'terrarium',
-			tileSize: 256,
-			// Past z11 MapLibre overzooms; the extra detail isn't worth the downloads here.
-			maxzoom: 11,
-			attribution: ATTRIBUTION_TERRAIN
-		},
-		mask: { type: 'geojson', data: mask },
-		neatline: { type: 'geojson', data: neatline },
-		ticks: { type: 'geojson', data: ticks }
-	},
-	layers: [
-		{ id: 'background', type: 'background', paint: { 'background-color': ABYSS } },
-		{
-			id: 'relief',
-			type: 'color-relief',
-			source: 'dem',
-			paint: {
-				'color-relief-color': [
-					'interpolate',
-					['linear'],
-					['elevation'],
-					...RELIEF.flatMap(([m, c]) => [m, c])
-				]
-			}
-		},
-		{
-			id: 'hillshade',
-			type: 'hillshade',
-			source: 'dem',
-			paint: {
-				'hillshade-exaggeration': 0.45,
-				'hillshade-shadow-color': 'rgba(0, 0, 0, 0.55)',
-				'hillshade-highlight-color': 'rgba(235, 232, 225, 0.09)',
-				'hillshade-accent-color': 'rgba(0, 0, 0, 0)'
-			}
-		},
-		{
-			id: 'coastline',
-			type: 'line',
-			source: 'openmaptiles',
-			'source-layer': 'water',
-			filter: ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false],
-			paint: {
-				'line-color': 'rgba(225, 222, 215, 0.24)',
-				'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.5, 9, 1.1]
-			}
-		},
-		{
-			id: 'border',
-			type: 'line',
-			source: 'openmaptiles',
-			'source-layer': 'boundary',
-			filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
-			paint: {
-				'line-color': 'rgba(210, 208, 200, 0.3)',
-				'line-width': 0.8,
-				'line-dasharray': [3, 2]
-			}
-		},
-		{
-			id: 'sea-names',
-			type: 'symbol',
-			source: 'openmaptiles',
-			'source-layer': 'water_name',
-			filter: ['match', ['geometry-type'], ['Point', 'MultiPoint'], true, false],
-			layout: {
-				'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
-				'text-font': ITALIC_FONT,
-				'text-size': ['match', ['get', 'class'], 'ocean', 15, 'sea', 13, 11],
-				'text-letter-spacing': 0.12,
-				'text-max-width': 7
+export function createMapStyle(origin = ''): StyleSpecification {
+	const demUrl = origin
+		? `${origin}/api/dem/{z}/{x}/{y}.png`
+		: 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+	return {
+		version: 8,
+		glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+		sources: {
+			openmaptiles: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+			dem: {
+				type: 'raster-dem',
+				// Terrarium-encoded elevation incl. bathymetry, served through our edge-cached
+				// same-origin route (HTTP/2+HTTP/3 multiplexing, Cloudflare PoP caching).
+				// Bounded to the archipelago + visible tilted horizon so distant tiles beyond the
+				// 72% dark mask are never downloaded. tileSize: 512 keeps z=5/z=6 ~1:1 with CSS pixels
+				// at country scale while still loading up to z=11 when zoomed in.
+				tiles: [demUrl],
+				bounds: [110, -2, 136, 26],
+				encoding: 'terrarium',
+				tileSize: 512,
+				maxzoom: 11,
+				attribution: ATTRIBUTION_TERRAIN
 			},
-			paint: {
-				'text-color': 'rgba(165, 168, 172, 0.7)',
-				'text-halo-color': ABYSS,
-				'text-halo-width': 1
-			}
+			mask: { type: 'geojson', data: mask },
+			neatline: { type: 'geojson', data: neatline },
+			ticks: { type: 'geojson', data: ticks }
 		},
-		{
-			id: 'islands',
-			type: 'symbol',
-			source: 'openmaptiles',
-			'source-layer': 'place',
-			minzoom: 5,
-			filter: ['==', ['get', 'class'], 'island'],
-			layout: {
-				'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
-				'text-font': ITALIC_FONT,
-				'text-size': 11
-			},
-			paint: {
-				'text-color': 'rgba(200, 196, 188, 0.6)',
-				'text-halo-color': ABYSS,
-				'text-halo-width': 1
-			}
-		},
-		{
-			id: 'countries',
-			type: 'symbol',
-			source: 'openmaptiles',
-			'source-layer': 'place',
-			maxzoom: 6,
-			filter: ['==', ['get', 'class'], 'country'],
-			layout: {
-				'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
-				'text-font': LABEL_FONT,
-				'text-size': 12,
-				'text-letter-spacing': 0.08
-			},
-			paint: {
-				'text-color': 'rgba(190, 190, 186, 0.45)',
-				'text-halo-color': ABYSS,
-				'text-halo-width': 1
-			}
-		},
-		// Only the biggest cities at country scale; smaller ones appear as you zoom in.
-		...cityLayers('cities-major', ['<=', ['get', 'rank'], 4], 0),
-		...cityLayers(
-			'cities-minor',
-			['all', ['>', ['get', 'rank'], 4], ['<=', ['get', 'rank'], 9]],
-			7
-		),
-		// Last, so the dimming covers labels outside the focus box too; the frame and its
-		// degree ticks stay crisp on top.
-		{ id: 'mask', type: 'fill', source: 'mask', paint: maskPaint() },
-		{
-			id: 'neatline',
-			type: 'line',
-			source: 'neatline',
-			paint: { 'line-color': 'rgba(215, 212, 205, 0.3)', 'line-width': 1 }
-		},
-		{
-			id: 'ticks',
-			type: 'symbol',
-			source: 'ticks',
-			layout: {
-				'text-field': ['get', 'label'],
-				'text-font': LABEL_FONT,
-				'text-size': 10,
-				'text-anchor': ['get', 'anchor'] as unknown as 'top',
-				'text-offset': [
-					'match',
-					['get', 'anchor'],
-					'top',
-					['literal', [0, 0.5]],
-					['literal', [-0.5, 0]]
-				] as unknown as [number, number],
-				'text-allow-overlap': true
-			},
-			paint: { 'text-color': 'rgba(170, 170, 166, 0.7)' }
+		layers: mapStyleLayers
+	};
+}
+
+const mapStyleLayers: StyleSpecification['layers'] = [
+	{ id: 'background', type: 'background', paint: { 'background-color': ABYSS } },
+	{
+		id: 'relief',
+		type: 'color-relief',
+		source: 'dem',
+		paint: {
+			'color-relief-color': [
+				'interpolate',
+				['linear'],
+				['elevation'],
+				...RELIEF.flatMap(([m, c]) => [m, c])
+			]
 		}
-	]
-};
+	},
+	{
+		id: 'hillshade',
+		type: 'hillshade',
+		source: 'dem',
+		paint: {
+			'hillshade-exaggeration': 0.45,
+			'hillshade-shadow-color': 'rgba(0, 0, 0, 0.55)',
+			'hillshade-highlight-color': 'rgba(235, 232, 225, 0.09)',
+			'hillshade-accent-color': 'rgba(0, 0, 0, 0)'
+		}
+	},
+	{
+		id: 'coastline',
+		type: 'line',
+		source: 'openmaptiles',
+		'source-layer': 'water',
+		filter: ['match', ['geometry-type'], ['Polygon', 'MultiPolygon'], true, false],
+		paint: {
+			'line-color': 'rgba(225, 222, 215, 0.24)',
+			'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.5, 9, 1.1]
+		}
+	},
+	{
+		id: 'border',
+		type: 'line',
+		source: 'openmaptiles',
+		'source-layer': 'boundary',
+		filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
+		paint: {
+			'line-color': 'rgba(210, 208, 200, 0.3)',
+			'line-width': 0.8,
+			'line-dasharray': [3, 2]
+		}
+	},
+	{
+		id: 'sea-names',
+		type: 'symbol',
+		source: 'openmaptiles',
+		'source-layer': 'water_name',
+		filter: ['match', ['geometry-type'], ['Point', 'MultiPoint'], true, false],
+		layout: {
+			'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
+			'text-font': ITALIC_FONT,
+			'text-size': ['match', ['get', 'class'], 'ocean', 15, 'sea', 13, 11],
+			'text-letter-spacing': 0.12,
+			'text-max-width': 7
+		},
+		paint: {
+			'text-color': 'rgba(165, 168, 172, 0.7)',
+			'text-halo-color': ABYSS,
+			'text-halo-width': 1
+		}
+	},
+	{
+		id: 'islands',
+		type: 'symbol',
+		source: 'openmaptiles',
+		'source-layer': 'place',
+		minzoom: 5,
+		filter: ['==', ['get', 'class'], 'island'],
+		layout: {
+			'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
+			'text-font': ITALIC_FONT,
+			'text-size': 11
+		},
+		paint: {
+			'text-color': 'rgba(200, 196, 188, 0.6)',
+			'text-halo-color': ABYSS,
+			'text-halo-width': 1
+		}
+	},
+	{
+		id: 'countries',
+		type: 'symbol',
+		source: 'openmaptiles',
+		'source-layer': 'place',
+		maxzoom: 6,
+		filter: ['==', ['get', 'class'], 'country'],
+		layout: {
+			'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
+			'text-font': LABEL_FONT,
+			'text-size': 12,
+			'text-letter-spacing': 0.08
+		},
+		paint: {
+			'text-color': 'rgba(190, 190, 186, 0.45)',
+			'text-halo-color': ABYSS,
+			'text-halo-width': 1
+		}
+	},
+	// Only the biggest cities at country scale; smaller ones appear as you zoom in.
+	...cityLayers('cities-major', ['<=', ['get', 'rank'], 4], 0),
+	...cityLayers('cities-minor', ['all', ['>', ['get', 'rank'], 4], ['<=', ['get', 'rank'], 9]], 7),
+	// Last, so the dimming covers labels outside the focus box too; the frame and its
+	// degree ticks stay crisp on top.
+	{ id: 'mask', type: 'fill', source: 'mask', paint: maskPaint() },
+	{
+		id: 'neatline',
+		type: 'line',
+		source: 'neatline',
+		paint: { 'line-color': 'rgba(215, 212, 205, 0.3)', 'line-width': 1 }
+	},
+	{
+		id: 'ticks',
+		type: 'symbol',
+		source: 'ticks',
+		layout: {
+			'text-field': ['get', 'label'],
+			'text-font': LABEL_FONT,
+			'text-size': 10,
+			'text-anchor': ['get', 'anchor'] as unknown as 'top',
+			'text-offset': [
+				'match',
+				['get', 'anchor'],
+				'top',
+				['literal', [0, 0.5]],
+				['literal', [-0.5, 0]]
+			] as unknown as [number, number],
+			'text-allow-overlap': true
+		},
+		paint: { 'text-color': 'rgba(170, 170, 166, 0.7)' }
+	}
+];
+
+export const mapStyle: StyleSpecification = createMapStyle();
 
 function cityLayers(
 	id: string,

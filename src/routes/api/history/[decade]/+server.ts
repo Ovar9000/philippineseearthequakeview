@@ -15,7 +15,7 @@ import type { RequestHandler } from './$types';
  * for the current decade, rarely) changes. Browsers and Cloudflare's CDN can then
  * cache them, and most visitors never reach the database at all.
  */
-export const GET: RequestHandler = async ({ params }) => {
+export const GET: RequestHandler = async ({ params, request }) => {
 	const decade = Number(params.decade);
 	if (
 		!Number.isInteger(decade) ||
@@ -32,6 +32,13 @@ export const GET: RequestHandler = async ({ params }) => {
 		);
 	}
 
+	const edgeCache = (globalThis.caches as { default?: Cache } | undefined)?.default;
+	const cacheKey = new Request(request.url, { method: 'GET' });
+	if (edgeCache) {
+		const cached = await edgeCache.match(cacheKey);
+		if (cached) return cached;
+	}
+
 	try {
 		const quakes = await quakesBetween(env.DB, Date.UTC(decade, 0, 1), Date.UTC(decade + 10, 0, 1));
 		const body: QuakeFeed = {
@@ -39,9 +46,17 @@ export const GET: RequestHandler = async ({ params }) => {
 			origin: 'database',
 			columns: toColumns(quakes)
 		};
-		// Past decades: cache for a day. The current one still gains quakes every few minutes.
-		const maxAge = decade === currentDecade() ? 900 : 86_400;
-		return json(body, { headers: { 'cache-control': `public, max-age=${maxAge}` } });
+		// Past decades are immutable historical catalogues; cache aggressively at the edge.
+		const isCurrent = decade === currentDecade();
+		const maxAge = isCurrent ? 900 : 86_400;
+		const swr = isCurrent ? 3600 : 604_800;
+		const response = json(body, {
+			headers: { 'cache-control': `public, max-age=${maxAge}, stale-while-revalidate=${swr}` }
+		});
+		if (edgeCache) {
+			await edgeCache.put(cacheKey, response.clone()).catch(() => {});
+		}
+		return response;
 	} catch (err) {
 		console.error('history query failed', err);
 		return json(

@@ -10,7 +10,7 @@ const SAMPLE = `#EventID|Time|Latitude|Longitude|Depth/km|Author|Catalog|Contrib
 `;
 
 describe('parseIsc', () => {
-	test('parses valid earthquake rows and skips comments and non-earthquakes', () => {
+	test('parses earthquake rows, skips comments/blasts, and ranks PHIVOLCS MAN over ISC', () => {
 		const records = parseIsc(SAMPLE);
 		expect(records).toHaveLength(2);
 		expect(records[0]).toMatchObject({
@@ -23,11 +23,7 @@ describe('parseIsc', () => {
 			region: 'Mindanao'
 		});
 		expect(records[0].time).toBe(Date.parse('2015-01-01T00:26:53.960Z'));
-	});
-
-	test('ranks PHIVOLCS MAN highest and ISC reviewed alongside USGS', () => {
-		const [man, isc] = parseIsc(SAMPLE);
-		expect(rankOf(man)).toBe(0);
-		expect(rankOf(isc)).toBe(1);
+		expect(rankOf(records[0])).toBe(0);
+		expect(rankOf(records[1])).toBe(1);
 	});
 });

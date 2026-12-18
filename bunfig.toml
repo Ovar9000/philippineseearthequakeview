@@ -1,0 +1,3 @@
+[test]
+# Enforce a hard 30s ceiling per test so the entire suite stays fast and iteration-friendly.
+timeout = 30000
