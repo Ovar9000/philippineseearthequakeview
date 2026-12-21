@@ -679,6 +679,10 @@
 							Natural Earth
 						</a>. Not an official warning service.
 					</p>
+					<p>
+						Made by
+						<a href="https://masba.tech" target="_blank" rel="noopener">masba.tech</a>.
+					</p>
 				</div>
 			</details>
 		</aside>
