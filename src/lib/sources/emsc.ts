@@ -88,3 +88,33 @@ export function parseEmsc(body: unknown): SourceRecord[] {
 	}
 	return out;
 }
+
+/** EMSC's "Did you feel it?": how many people reported feeling each quake. */
+const FELT_QUERY = 'https://www.seismicportal.eu/testimonies-ws/api/search';
+
+export interface FeltCount {
+	sourceKey: string;
+	felt: number;
+}
+
+/** Newest first. EMSC has these for small local quakes that no other agency covers. */
+export async function fetchEmscFelt(
+	limit: number,
+	fetchFn: typeof fetch = fetch
+): Promise<FeltCount[]> {
+	const params = new URLSearchParams({
+		minlat: String(PH_BOUNDS.minLat),
+		maxlat: String(PH_BOUNDS.maxLat),
+		minlon: String(PH_BOUNDS.minLon),
+		maxlon: String(PH_BOUNDS.maxLon),
+		limit: String(limit),
+		format: 'json'
+	});
+	const res = await fetchFn(`${FELT_QUERY}?${params}`, { signal: AbortSignal.timeout(30_000) });
+	if (res.status === 204) return [];
+	if (!res.ok) throw new Error(`EMSC felt reports responded ${res.status}`);
+	const rows = (await res.json()) as { ev_unid?: string; ev_nbtestimonies?: number }[];
+	return rows
+		.filter((r) => r.ev_unid && (r.ev_nbtestimonies ?? 0) > 0)
+		.map((r) => ({ sourceKey: `emsc:${r.ev_unid}`, felt: r.ev_nbtestimonies! }));
+}

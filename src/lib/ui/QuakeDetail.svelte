@@ -1,10 +1,26 @@
 <script lang="ts">
-	import { agencyName, depthBand, magClass, prettyRegion } from '#lib/quakes/region.js';
+	import { untrack, type Snippet } from 'svelte';
+	import ShareLink from './ShareLink.svelte';
+	import { agencyName, depthBand, magClass } from '#lib/quakes/region.js';
 	import { formatCoord, formatPht, formatRelative } from '#lib/quakes/format.js';
-	import { fetchUsgsImpact, formatMmi, type UsgsImpactDetail } from '#lib/quakes/notable.js';
+	import { formatMmi } from '#lib/quakes/notable.js';
+	import type { Story } from '#lib/quakes/event.js';
 	import type { Quake } from '#lib/quakes/types.js';
 
-	let { quake, onclose }: { quake: Quake; onclose: () => void } = $props();
+	interface Props {
+		quake: Quake;
+		/** Where it struck, in words. */
+		place: string;
+		story: Story | null;
+		/** Smaller quakes nearby in the week after; null when that can't be told. */
+		followed: number | null;
+		/** False while the tour is driving, so it doesn't pull the keyboard focus along. */
+		takeFocus: boolean;
+		shareUrl: string;
+		onclose: () => void;
+		children?: Snippet;
+	}
+	let { quake, place, story, followed, takeFocus, shareUrl, onclose, children }: Props = $props();
 
 	const band = $derived(depthBand(quake.depth));
 	const mag = $derived(magClass(quake.mag));
@@ -17,20 +33,8 @@
 		id: quake.source.slice(quake.source.indexOf(':') + 1)
 	});
 
-	/** Live USGS ShakeMap/PAGER/DYFI enrichment for USGS-sourced events. */
-	let impact = $state<UsgsImpactDetail | null>(null);
-	$effect(() => {
-		const { kind, id } = sourceInfo;
-		impact = null;
-		if (kind !== 'usgs' || !id) return;
-		let cancelled = false;
-		fetchUsgsImpact(id).then((d) => {
-			if (!cancelled) impact = d;
-		});
-		return () => {
-			cancelled = true;
-		};
-	});
+	const shaking = $derived(story?.usgs?.mmi ?? story?.impact?.mmi ?? null);
+	const felt = $derived(Math.max(story?.impact?.felt ?? 0, story?.usgs?.felt ?? 0));
 
 	/** The agency's own page for the record we're showing. */
 	const link = $derived.by(() => {
@@ -57,7 +61,7 @@
 	// Move focus into the panel when a new quake is opened, for keyboard users.
 	$effect(() => {
 		quake.id;
-		closeBtn?.focus({ preventScroll: true });
+		if (untrack(() => takeFocus)) closeBtn?.focus({ preventScroll: true });
 	});
 </script>
 
@@ -81,7 +85,7 @@
 		</button>
 	</header>
 
-	<h2 id="detail-title">{prettyRegion(quake.region) || 'Unnamed region'}</h2>
+	<h2 id="detail-title">{place}</h2>
 
 	<dl>
 		<div>
@@ -109,19 +113,28 @@
 			<dt>Source</dt>
 			<dd>{agencyName(quake.author)}</dd>
 		</div>
-		{#if impact?.mmi}
+		{#if shaking}
 			<div>
 				<dt>Intensity</dt>
-				<dd>{formatMmi(impact.mmi)}</dd>
+				<dd>{formatMmi(shaking)}</dd>
 			</div>
 		{/if}
-		{#if impact?.felt && impact.felt > 0}
+		{#if felt > 0}
 			<div>
 				<dt>Felt</dt>
-				<dd>{impact.felt.toLocaleString()} reports</dd>
+				<dd>{felt.toLocaleString()} {felt === 1 ? 'person' : 'people'} reported it</dd>
 			</div>
 		{/if}
-		{#if impact?.tsunami}
+		{#if followed}
+			<div>
+				<dt>Afterwards</dt>
+				<dd>
+					{followed.toLocaleString()} smaller {followed === 1 ? 'quake' : 'quakes'} within 100 km in the
+					next 7 days
+				</dd>
+			</div>
+		{/if}
+		{#if story?.usgs?.tsunami || story?.impact?.tsunami}
 			<div>
 				<dt>Tsunami</dt>
 				<dd>Alert / event flagged</dd>
@@ -129,9 +142,14 @@
 		{/if}
 	</dl>
 
-	{#if link}
-		<a class="more" href={link.href} target="_blank" rel="noopener noreferrer">{link.label}</a>
-	{/if}
+	{@render children?.()}
+
+	<footer>
+		{#if link}
+			<a class="more" href={link.href} target="_blank" rel="noopener noreferrer">{link.label}</a>
+		{/if}
+		<ShareLink url={shareUrl} title="M{quake.mag.toFixed(1)} earthquake, {place}" />
+	</footer>
 </article>
 
 <style>
@@ -257,8 +275,16 @@
 			border-color: var(--ink-muted);
 		}
 	}
+	footer {
+		display: flex;
+		justify-content: space-between;
+		align-items: center;
+		gap: 0.75rem;
+		padding-block-start: 0.7rem;
+		border-block-start: 1px solid var(--line);
+		font-size: 0.84rem;
+	}
 	.more {
 		color: var(--accent);
-		font-size: 0.9rem;
 	}
 </style>

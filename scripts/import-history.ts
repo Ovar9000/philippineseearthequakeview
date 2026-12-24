@@ -30,6 +30,7 @@ import { fetchUsgs } from '../src/lib/sources/usgs.js';
 import { fetchEmsc, fdsnTime } from '../src/lib/sources/emsc.js';
 import { fetchIsc } from '../src/lib/sources/isc.js';
 import { mergeRecords, type SourceRecord, type StoredQuake } from '../src/lib/quakes/merge.js';
+import { STRONG_MAG } from '../src/lib/server/store.js';
 
 const ROOT = join(import.meta.dir, '..');
 const CACHE = join(ROOT, 'data', 'cache');
@@ -155,7 +156,7 @@ function batches<T>(items: T[], size: number): T[][] {
 /**
  * D1 counts each index entry as a row written. Measured on D1: a quake row costs 3
  * (the row, its primary key index, quakes_time); a link row also costs 3 (the row,
- * its primary key index, quake_sources_quake).
+ * its primary key index, quake_sources_quake). Strong quakes cost one more, for quakes_strong.
  */
 const WRITES_PER_ROW = 3;
 
@@ -167,12 +168,15 @@ for (const l of links) {
 	else linksByQuake.set(l.quakeId, [l]);
 }
 
+const writesFor = (q: StoredQuake) =>
+	WRITES_PER_ROW * (1 + (linksByQuake.get(q.id)?.length ?? 0)) + (q.mag >= STRONG_MAG ? 1 : 0);
+
 /** Split newest-first into parts that each stay under the daily write budget. */
 const parts: StoredQuake[][] = [[]];
 let budget = 0;
 for (let i = quakes.length - 1; i >= 0; i--) {
 	const q = quakes[i];
-	const cost = WRITES_PER_ROW * (1 + (linksByQuake.get(q.id)?.length ?? 0));
+	const cost = writesFor(q);
 	if (budget + cost > maxWrites && parts[parts.length - 1].length > 0) {
 		parts.push([]);
 		budget = 0;
@@ -229,7 +233,7 @@ parts.forEach((part, i) => {
 	writeFileSync(out, lines.join('\n') + '\n');
 	const from = new Date(part[0].time).toISOString().slice(0, 10);
 	const to = new Date(part[part.length - 1].time).toISOString().slice(0, 10);
-	const writes = WRITES_PER_ROW * (part.length + partLinks.length);
+	const writes = part.reduce((sum, q) => sum + writesFor(q), 0);
 	console.log(
 		`Wrote ${out} (${(Bun.file(out).size / 1e6).toFixed(1)} MB): ${part.length.toLocaleString()} quakes, ${from} → ${to}, ~${writes.toLocaleString()} writes`
 	);

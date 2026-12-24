@@ -1,3 +1,5 @@
+import type { Article } from '../news/types.js';
+
 /** One earthquake, trimmed to what the map needs. */
 export interface Quake {
 	/** Our stable id for this earthquake, e.g. "usgs:us7000abcd" or "emsc:20261201_0000293". */
@@ -49,3 +51,36 @@ export interface QuakeFeed {
 
 /** Days back from now, or 'all' for the full history (loaded decade by decade). */
 export type TimeWindow = 1 | 7 | 30 | 365 | 'all';
+
+/** What a quake did, where an agency measured or modelled it. */
+export interface Impact {
+	/** People who reported feeling it, EMSC and USGS together. */
+	felt: number;
+	/** Strongest shaking people reported, Modified Mercalli scale. */
+	cdi: number | null;
+	/** Strongest shaking in the USGS ShakeMap, Modified Mercalli scale. */
+	mmi: number | null;
+	/** USGS PAGER estimate of losses. */
+	alert: 'green' | 'yellow' | 'orange' | 'red' | null;
+	tsunami: boolean;
+}
+
+/** GET /api/event: everything we know about one quake beyond its row on the map. */
+export interface EventDetail {
+	/** Null when the quake isn't in the database (or there is none). */
+	quake: Quake | null;
+	/** USGS event id, which opens its ShakeMap and fault data. */
+	usgsId: string | null;
+	impact: Impact | null;
+	articles: Article[];
+}
+
+/** GET /api/near: the strongest quakes around a place in the whole catalogue. */
+export interface NearbyHistory {
+	/** Year of the oldest quake in the catalogue, so the page says how far back this looks. */
+	since: number | null;
+	km: number;
+	minMag: number;
+	count: number;
+	strongest: Quake[];
+}

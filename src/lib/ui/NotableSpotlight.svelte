@@ -5,6 +5,8 @@
 	or whenever the user clicks a notable quake on the map or timeline.
 -->
 <script lang="ts">
+	import type { Snippet } from 'svelte';
+	import ShareLink from './ShareLink.svelte';
 	import { magClass, depthBand } from '#lib/quakes/region.js';
 	import { formatPht } from '#lib/quakes/format.js';
 	import {
@@ -28,9 +30,20 @@
 		/** Keep playback slowed while pointer/focus is inside the card. */
 		onhold?: (holding: boolean) => void;
 		onclose: () => void;
+		shareUrl: string;
+		children?: Snippet;
 	}
 
-	let { event, fromPlayback = false, onwatch, onfocus, onhold, onclose }: Props = $props();
+	let {
+		event,
+		fromPlayback = false,
+		onwatch,
+		onfocus,
+		onhold,
+		onclose,
+		shareUrl,
+		children
+	}: Props = $props();
 
 	let watching = $state(false);
 	let imgFailed = $state(false);
@@ -223,11 +236,14 @@
 		<p class="summary">{event.summary}</p>
 	{/if}
 
+	{@render children?.()}
+
 	<footer>
 		{#if fromPlayback && !watching}
 			<span class="playback-note">Playback slowed · hover to hold</span>
 		{:else if onfocus}
 			<button type="button" class="action" onclick={onfocus}>Focus on map</button>
+			<ShareLink url={shareUrl} title={event.title} />
 		{/if}
 		<div class="links">
 			{#if event.usgsId}

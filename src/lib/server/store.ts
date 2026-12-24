@@ -46,6 +46,44 @@ export async function quakesBetween(db: D1Database, from: number, to: number): P
 	return results.map(toQuake);
 }
 
+/** Specific earthquakes, in no particular order. At most 100 ids. */
+export async function quakesById(db: D1Database, ids: string[]): Promise<Quake[]> {
+	if (ids.length === 0) return [];
+	const { results } = await db
+		.prepare(`SELECT ${COLUMNS} FROM quakes WHERE id IN (${ids.map(() => '?').join(',')})`)
+		.bind(...ids)
+		.all<QuakeRow>();
+	return results.map(toQuake);
+}
+
+/** Year of the oldest quake stored: 1901 with the full history, later with a partial import. */
+export async function firstYear(db: D1Database): Promise<number | null> {
+	const time = await db.prepare('SELECT MIN(time) AS t FROM quakes').first<number | null>('t');
+	return time === null ? null : new Date(time).getUTCFullYear();
+}
+
+/** What counts as strong in `strongInBox` and in the `quakes_strong` index. */
+export const STRONG_MAG = 5.5;
+
+/**
+ * Strong quakes inside a box, strongest first. The magnitude is written into the query, not
+ * bound: SQLite only uses a partial index when the query repeats its condition word for word.
+ */
+export async function strongInBox(
+	db: D1Database,
+	box: { minLat: number; maxLat: number; minLon: number; maxLon: number }
+): Promise<Quake[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT ${COLUMNS} FROM quakes
+			 WHERE mag >= ${STRONG_MAG} AND lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4
+			 ORDER BY mag DESC`
+		)
+		.bind(box.minLat, box.maxLat, box.minLon, box.maxLon)
+		.all<QuakeRow>();
+	return results.map(toQuake);
+}
+
 // --- Used by the ingest Worker --------------------------------------------------
 
 /** D1 allows at most 100 bound parameters per statement. */

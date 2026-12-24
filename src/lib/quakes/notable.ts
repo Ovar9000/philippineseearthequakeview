@@ -7,6 +7,7 @@
  */
 import cpi from './cpi.json' with { type: 'json' };
 import { distanceKm } from './merge.js';
+import type { Plane } from './fault.js';
 import type { Quake } from './types.js';
 
 export interface NotableMedia {
@@ -75,6 +76,10 @@ export interface UsgsImpactDetail {
 	tsunami?: boolean;
 	sig?: number;
 	url?: string;
+	/** Which way the fault moved (one of the two planes that fit the recordings). */
+	plane?: Plane;
+	/** Address of the ShakeMap's lines of equal shaking, as GeoJSON. */
+	contoursUrl?: string;
 }
 
 /**
@@ -270,6 +275,25 @@ export function findQuakeForNotable(event: NotableEvent, quakes: Quake[]): Quake
 	return best;
 }
 
+interface UsgsProduct {
+	properties?: Record<string, string>;
+	contents?: Record<string, { url: string }>;
+}
+
+function readPlane(product: UsgsProduct | undefined): Plane | undefined {
+	const p = product?.properties;
+	if (!p) return undefined;
+	const n = (key: string) => Number.parseFloat(p[key] ?? '');
+	// Older records call the rake "slip".
+	const rake = n('nodal-plane-1-rake');
+	const plane = {
+		strike: n('nodal-plane-1-strike'),
+		dip: n('nodal-plane-1-dip'),
+		rake: Number.isFinite(rake) ? rake : n('nodal-plane-1-slip')
+	};
+	return Object.values(plane).every(Number.isFinite) ? plane : undefined;
+}
+
 /** In-memory cache for on-demand USGS event impact fetches. */
 const usgsImpactCache = new Map<string, Promise<UsgsImpactDetail | null>>();
 
@@ -297,10 +321,12 @@ export function fetchUsgsImpact(usgsId: string): Promise<UsgsImpactDetail | null
 					tsunami?: number | null;
 					sig?: number | null;
 					url?: string | null;
+					products?: Record<string, UsgsProduct[] | undefined>;
 				};
 			};
 			const p = body.properties;
 			if (!p) return null;
+			const products = p.products ?? {};
 			return {
 				mmi: p.mmi ?? undefined,
 				cdi: p.cdi ?? undefined,
@@ -308,7 +334,9 @@ export function fetchUsgsImpact(usgsId: string): Promise<UsgsImpactDetail | null
 				alert: p.alert ?? undefined,
 				tsunami: p.tsunami === 1 ? true : undefined,
 				sig: p.sig ?? undefined,
-				url: p.url ?? undefined
+				url: p.url ?? undefined,
+				plane: readPlane(products['moment-tensor']?.[0] ?? products['focal-mechanism']?.[0]),
+				contoursUrl: products.shakemap?.[0]?.contents?.['download/cont_mmi.json']?.url
 			};
 		} catch {
 			return null;

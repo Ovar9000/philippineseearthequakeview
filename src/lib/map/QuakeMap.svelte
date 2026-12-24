@@ -32,6 +32,7 @@
 	import { swathPolygon, type LonLat, type Section } from '#lib/quakes/section.js';
 	import type { Quake } from '#lib/quakes/types.js';
 	import type { FaultFile, FaultLine, Volcano } from '#lib/geology/types.js';
+	import type { Slab } from '#lib/geology/slabs.js';
 	import { createMapStyle } from './style.js';
 	import {
 		lngLatDepthToMercator,
@@ -41,6 +42,7 @@
 		pickQuakeAtPoint,
 		projectMercatorToScreen
 	} from './gpu-buffers.js';
+	import { offsetKm } from './geo.js';
 	import { QuakeWebGLLayer, type CirclePassData, type LinePassData } from './quake-gl.js';
 
 	interface Props {
@@ -56,8 +58,16 @@
 		inSection?: Set<string> | null;
 		/** When true, the next two map clicks define a new section line. */
 		drawing?: boolean;
-		/** Show active faults, trenches and volcanoes. */
+		/** Show active faults, trenches, volcanoes and the sinking plates below them. */
 		showFaults?: boolean;
+		/** The sinking plates, once downloaded. */
+		slabs?: Slab[];
+		/** Lines of equal shaking around the open quake; `estimated` ones are dashed. */
+		shaking?: FeatureCollection | null;
+		/** A place someone searched for, circled at 100 km. */
+		place?: { name: string; lat: number; lon: number } | null;
+		/** The latest quake, marked with a ring when it is fresh. */
+		newest?: Quake | null;
 		/** Vertical exaggeration applied to depth in the 3D view. */
 		exaggeration?: number;
 		/**
@@ -89,6 +99,10 @@
 		inSection = null,
 		drawing = false,
 		showFaults = true,
+		slabs = [],
+		shaking = null,
+		place = null,
+		newest = null,
 		exaggeration = 2,
 		time,
 		play = null,
@@ -102,6 +116,8 @@
 	const INK: [number, number, number] = [236, 235, 230];
 	/** UI accent (chalk), kept neutral so magnitude colours are the only colour. */
 	const ACCENT: [number, number, number] = [228, 225, 216];
+	/** Light around M6+ quakes: their violet, lifted so it shows on the dark sea. */
+	const GLOW: [number, number, number] = [168, 122, 240];
 	/** Depth scaffold colour: a warm grey, like pencil lines on a chart. */
 	const GRID: [number, number, number] = [190, 187, 178];
 	/** Fewer quakes than this get a thin dark outline; more, and outlines turn to noise. */
@@ -303,6 +319,81 @@
 					'icon-ignore-placement': true
 				}
 			});
+			m.addSource('place', { type: 'geojson', data: emptyFC() });
+			m.addLayer({
+				id: 'place-circle',
+				type: 'line',
+				source: 'place',
+				filter: ['==', ['geometry-type'], 'Polygon'],
+				paint: { 'line-color': '#e4e1d8', 'line-width': 1.2, 'line-opacity': 0.55 }
+			});
+			m.addLayer({
+				id: 'place-dot',
+				type: 'circle',
+				source: 'place',
+				filter: ['==', ['geometry-type'], 'Point'],
+				paint: {
+					'circle-radius': 4.5,
+					'circle-color': '#0e0f12',
+					'circle-stroke-color': '#ecebe6',
+					'circle-stroke-width': 2,
+					'circle-pitch-alignment': 'viewport'
+				}
+			});
+			m.addLayer({
+				id: 'place-label',
+				type: 'symbol',
+				source: 'place',
+				filter: ['==', ['geometry-type'], 'Point'],
+				layout: {
+					'text-field': ['get', 'name'],
+					'text-font': ['Noto Sans Regular'],
+					'text-size': 14,
+					'text-anchor': 'bottom',
+					'text-offset': [0, -0.8],
+					'text-allow-overlap': true
+				},
+				paint: {
+					'text-color': '#ecebe6',
+					'text-halo-color': 'rgba(14, 15, 18, 0.95)',
+					'text-halo-width': 2.5
+				}
+			});
+			m.addSource('shaking', { type: 'geojson', data: emptyFC() });
+			for (const estimated of [false, true])
+				m.addLayer({
+					id: estimated ? 'shaking-estimated' : 'shaking-measured',
+					type: 'line',
+					source: 'shaking',
+					filter: ['==', ['get', 'estimated'], estimated],
+					layout: { 'line-join': 'round' },
+					paint: {
+						'line-color': '#e4e1d8',
+						// Stronger shaking, stronger line.
+						'line-width': ['interpolate', ['linear'], ['get', 'mmi'], 3, 0.8, 8, 2.4],
+						'line-opacity': ['interpolate', ['linear'], ['get', 'mmi'], 3, 0.32, 8, 0.85],
+						...(estimated ? { 'line-dasharray': [3, 2.5] } : {})
+					}
+				});
+			m.addLayer({
+				id: 'shaking-labels',
+				type: 'symbol',
+				source: 'shaking',
+				layout: {
+					'symbol-placement': 'line',
+					'symbol-spacing': 320,
+					'text-field': ['get', 'label'],
+					'text-font': ['Noto Sans Regular'],
+					'text-size': 12,
+					'text-rotation-alignment': 'viewport',
+					'text-pitch-alignment': 'viewport'
+				},
+				paint: {
+					'text-color': '#ecebe6',
+					'text-halo-color': 'rgba(14, 15, 18, 0.95)',
+					'text-halo-width': 2.5
+				}
+			});
 			m.addLayer({
 				id: 'section-swath-fill',
 				type: 'fill',
@@ -334,6 +425,7 @@
 	/** Keep the 3 depth labels + 2 section badges glued to 3D world coords on every WebGL frame. */
 	let depthLabelEls: HTMLSpanElement[] = [];
 	let secLabelEls: HTMLSpanElement[] = [];
+	let newestEl = $state<HTMLSpanElement | null>(null);
 
 	function updateProjectedLabels(matrix: Float32Array, width: number, height: number) {
 		if (!labelOverlayEl) return;
@@ -357,6 +449,20 @@
 				el.style.opacity = String(tiltAlpha * 0.78);
 				el.style.transform = `translate3d(${(pt[0] - 8).toFixed(1)}px, ${pt[1].toFixed(1)}px, 0) translate(-100%, -50%)`;
 			}
+		}
+
+		if (newestEl && newest) {
+			const [mx, my, mz] = lngLatDepthToMercator(
+				newest.lon,
+				newest.lat,
+				newest.depth,
+				tilted,
+				exaggeration
+			);
+			const pt = projectMercatorToScreen(matrix, mx, my, mz, width, height);
+			newestEl.style.display = pt ? '' : 'none';
+			if (pt)
+				newestEl.style.transform = `translate3d(${pt[0].toFixed(1)}px, ${pt[1].toFixed(1)}px, 0)`;
 		}
 
 		const activeSec = section;
@@ -614,6 +720,43 @@
 	});
 
 	$effect(() => {
+		const at = place;
+		if (!styleReady || !map) return;
+		const data: FeatureCollection = !at
+			? emptyFC()
+			: {
+					type: 'FeatureCollection',
+					features: [
+						{
+							type: 'Feature',
+							properties: { name: at.name },
+							geometry: { type: 'Point', coordinates: [at.lon, at.lat] }
+						},
+						{
+							type: 'Feature',
+							properties: {},
+							geometry: {
+								type: 'Polygon',
+								coordinates: [Array.from({ length: 73 }, (_, i) => offsetKm(at, 100, i * 5))]
+							}
+						}
+					]
+				};
+		(map.getSource('place') as GeoJSONSource | undefined)?.setData(data);
+	});
+
+	$effect(() => {
+		const data = shaking;
+		if (!styleReady || !map) return;
+		(map.getSource('shaking') as GeoJSONSource | undefined)?.setData(data ?? emptyFC());
+	});
+
+	$effect(() => {
+		if (!styleReady || !quakeLayer || slabs.length === 0) return;
+		quakeLayer.setSlabs(slabs, exaggeration, !reducedMotion());
+	});
+
+	$effect(() => {
 		const vis = showFaults ? 'visible' : 'none';
 		if (!styleReady || !map) return;
 		for (const id of ['faults', 'trenches', 'trench-labels', 'volcanoes']) {
@@ -689,6 +832,7 @@
 		const dense = denseState;
 		const filterRange = currentFilterRange;
 		const filterSoftRange = currentSoftRange;
+		const faultsShown = showFaults;
 
 		// 1. 3D scaffold lines: depth planes (3x4=12 segs) + 4 vertical posts + optional 3-seg section curtain
 		const segSrc: number[] = [];
@@ -785,6 +929,49 @@
 			};
 		}
 
+		// 2b. Soft light: around the strongest quakes, and brighter around the open one
+		const glows: CirclePassData[] = [];
+		const glow = (
+			positions: Float32Array,
+			radii: Float32Array,
+			colors: Uint8Array,
+			radiusScale: number,
+			filterVals: Float32Array | null
+		): CirclePassData => ({
+			count: radii.length,
+			positions,
+			radii,
+			fillColors: colors,
+			strokeColors: colors,
+			filterVals,
+			radiusScale,
+			radiusAdd: 6,
+			lineWidthPx: 0,
+			filled: true,
+			stroked: false,
+			filterEnabled: filterVals !== null,
+			glow: true
+		});
+		if (strong.length > 0) {
+			const light = new Uint8Array(strong.length * 4);
+			for (let i = 0; i < strong.length; i++) {
+				const dim = inside && !inside.has(strong[i].id);
+				light.set([...GLOW, dim ? 10 : dense ? 60 : 110], i * 4);
+			}
+			glows.push(glow(bigGeometry.positions, bigGeometry.radii, light, sizeScale * 6, bigFilter));
+		}
+		const lit = (selected ? lookup.get(selected) : undefined) ?? spotlight;
+		if (lit)
+			glows.push(
+				glow(
+					new Float32Array(lngLatDepthToMercator(lit.lon, lit.lat, lit.depth, tilted, exag)),
+					new Float32Array([magRadius(lit.mag)]),
+					new Uint8Array([...magClass(lit.mag).rgb, 170]),
+					sizeScale * 12,
+					null
+				)
+			);
+
 		// 3. Playback arrival ripple rings
 		let arrivals: CirclePassData | null = null;
 		if (playing && !reducedMotion()) {
@@ -821,6 +1008,15 @@
 					stroked: true,
 					filterEnabled: false
 				};
+				glows.push(
+					glow(
+						pos,
+						new Float32Array(arrived.map((q) => magRadius(q.mag))),
+						col,
+						sizeScale * 7,
+						null
+					)
+				);
 			}
 		}
 
@@ -932,6 +1128,9 @@
 			sizeScale,
 			dropAlpha,
 			tiltAlpha,
+			slabAlpha: faultsShown ? 1 : 0,
+			exaggeration: exag,
+			glows,
 			filterRange,
 			filterSoftRange,
 			scaffoldLines,
@@ -968,7 +1167,8 @@
 	$effect(() => {
 		if (!mapReady || !map || !orbiting) return;
 		const m = map;
-		if (m.getPitch() < ORBIT_MIN_PITCH)
+		// Unless a flight is under way, which would be cut short (and tilts the camera itself).
+		if (m.getPitch() < ORBIT_MIN_PITCH && performance.now() >= cameraBusyUntil)
 			m.easeTo({ pitch: ORBIT_MIN_PITCH, duration: cameraMove(900) });
 		let frame = 0;
 		let last = performance.now();
@@ -998,7 +1198,58 @@
 				? Math.max(map.getZoom(), compact ? 5.4 : 0)
 				: Math.max(map.getZoom(), 6.5);
 		const offset: [number, number] = compact ? [0, -Math.round(innerHeight * 0.24)] : [0, 0];
-		map.easeTo({ center: [q.lon, q.lat], zoom: targetZoom, offset, duration: cameraMove(800) });
+		map.easeTo({
+			center: centreFor(q),
+			zoom: targetZoom,
+			offset,
+			duration: cameraMove(800)
+		});
+	}
+
+	/**
+	 * Where to point the camera for a quake. In a tilted view a deep quake appears well below
+	 * its spot on the surface, so aim part of the way there: both ends of its drop-line show.
+	 */
+	function centreFor(
+		q: { lon: number; lat: number; depth?: number },
+		bearing = map?.getBearing() ?? 0
+	): LonLat {
+		if (!map || map.getPitch() < 15) return [q.lon, q.lat];
+		const seenBelow = (q.depth ?? 0) * exaggeration * Math.tan((map.getPitch() * Math.PI) / 180);
+		return offsetKm(q, Math.min(seenBelow * 0.55, 380), bearing + 180);
+	}
+
+	/** Travel to a quake or place, for the tour and for search. */
+	export function flyTo(at: { lon: number; lat: number; depth?: number }, zoom: number, ms = 2600) {
+		if (!map) return;
+		const compact = compactScreen();
+		// While orbiting, keep turning during the flight, so it flows into the next slow circle.
+		const bearing = map.getBearing() + (orbiting ? 14 : 0);
+		map.easeTo({
+			center: centreFor(at, bearing),
+			bearing,
+			zoom: compact ? zoom - 0.8 : zoom,
+			pitch: orbiting ? Math.max(map.getPitch(), ORBIT_MIN_PITCH) : map.getPitch(),
+			offset: compact ? [0, -Math.round(innerHeight * 0.2)] : [0, 0],
+			duration: cameraMove(ms),
+			easing: (t) => (t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2)
+		});
+	}
+
+	/** Send P and S waves out from a quake. Nothing moves for people who asked for less motion. */
+	export function startWaves(q: Pick<Quake, 'lon' | 'lat' | 'depth' | 'mag'>) {
+		if (reducedMotion()) return;
+		quakeLayer?.startWaves({
+			lon: q.lon,
+			lat: q.lat,
+			depth: q.depth,
+			mag: q.mag,
+			rgb: magClass(q.mag).rgb
+		});
+	}
+
+	export function stopWaves() {
+		quakeLayer?.stopWaves();
 	}
 </script>
 
@@ -1013,6 +1264,11 @@
 	aria-label="Map of earthquakes in the Philippines"
 >
 	<div class="map-labels" bind:this={labelOverlayEl} aria-hidden="true">
+		{#if newest}
+			{#key newest.id}
+				<span class="newest" bind:this={newestEl} style="display:none"><i></i><i></i></span>
+			{/key}
+		{/if}
 		{#each DEPTH_PLANES as d, i (d)}
 			<span class="depth-label" bind:this={depthLabelEls[i]} style="display:none">{d} km</span>
 		{/each}
@@ -1040,6 +1296,45 @@
 		pointer-events: none;
 		overflow: hidden;
 		z-index: 1;
+	}
+	/* Two rings leave the newest quake a few times, then stop: enough to catch the eye. */
+	.newest {
+		position: absolute;
+		top: 0;
+		left: 0;
+	}
+	.newest i {
+		position: absolute;
+		inline-size: 56px;
+		block-size: 56px;
+		inset: -28px auto auto -28px;
+		border: 1.5px solid #ecebe6;
+		border-radius: 50%;
+		opacity: 0;
+		animation: newest 1.6s cubic-bezier(0.22, 1, 0.36, 1) 3;
+	}
+	.newest i + i {
+		animation-delay: 0.35s;
+	}
+	@keyframes newest {
+		from {
+			transform: scale(0.12);
+			opacity: 0.9;
+		}
+		to {
+			transform: scale(1);
+			opacity: 0;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.newest i {
+			animation: none;
+			opacity: 0.8;
+			transform: scale(0.45);
+		}
+		.newest i + i {
+			display: none;
+		}
 	}
 	.depth-label {
 		position: absolute;

@@ -1,5 +1,9 @@
 import type { CustomLayerInterface, CustomRenderMethodInput, Map as MlMap } from 'maplibre-gl';
+import type { Slab } from '#lib/geology/slabs.js';
+import { compileProgram, invert4 } from './gl-util.js';
 import type { QuakeColorBuffers, QuakeGeometryBuffers } from './gpu-buffers.js';
+import { SlabPass } from './slab-pass.js';
+import { WavePass, type WaveSource } from './wave-pass.js';
 
 export interface LinePassData {
 	count: number;
@@ -26,6 +30,8 @@ export interface CirclePassData {
 	filled: boolean;
 	stroked: boolean;
 	filterEnabled: boolean;
+	/** Soft light instead of a disc: fades from the centre to nothing at the radius. */
+	glow?: boolean;
 }
 
 export interface QuakeSceneState {
@@ -37,11 +43,16 @@ export interface QuakeSceneState {
 	sizeScale: number;
 	dropAlpha: number;
 	tiltAlpha: number;
+	/** Opacity of the sinking plates; 0 hides them. */
+	slabAlpha: number;
+	exaggeration: number;
 	filterRange: [number, number];
 	filterSoftRange: [number, number] | null;
 	/** Depth planes + posts + section curtain + spotlight tether + draw line. */
 	scaffoldLines: LinePassData | null;
 	overlayLines: LinePassData | null;
+	/** Soft light around the strongest quakes, new arrivals and the selection. */
+	glows: CirclePassData[];
 	/** M6+ rings, playback arrival ripples, spotlight rings, highlight rings, draw-start dot. */
 	bigRings: CirclePassData | null;
 	arrivals: CirclePassData | null;
@@ -117,6 +128,7 @@ precision highp float;
 
 uniform float u_filled;
 uniform float u_stroked;
+uniform float u_glow;
 
 in vec2 v_localPx;
 in float v_radiusPx;
@@ -128,21 +140,32 @@ out vec4 fragColor;
 
 void main() {
 	float dist = length(v_localPx);
+	if (u_glow > 0.5) {
+		float t = max(0.0, 1.0 - dist / v_radiusPx);
+		// Colour without alpha adds light: glows brighten what is behind them.
+		fragColor = vec4(v_fill.rgb * v_fill.a * t * t * t, 0.0);
+		return;
+	}
 	float halfStroke = u_stroked > 0.5 ? v_lineWidth * 0.5 : 0.0;
 	float outerEdge = v_radiusPx + halfStroke;
 	float outerMask = 1.0 - smoothstep(outerEdge - 0.75, outerEdge + 0.75, dist);
 	if (outerMask <= 0.001) discard;
+
+	// Bigger dots are lit from the upper left, so they read as beads hanging in the ground.
+	// Kept slight: the colour has to match the magnitude legend.
+	float lit = 1.0 - length(v_localPx / max(v_radiusPx, 0.001) - vec2(-0.38, 0.42)) * 0.62;
+	vec3 fill = v_fill.rgb * mix(1.0, 0.8 + 0.42 * lit, smoothstep(2.5, 5.0, v_radiusPx));
 
 	vec4 col = vec4(0.0);
 	if (u_filled > 0.5 && u_stroked > 0.5) {
 		float innerEdge = max(0.0, v_radiusPx - halfStroke);
 		float strokeMix = smoothstep(innerEdge - 0.65, innerEdge + 0.65, dist);
 		// Blend stroke over fill (straight alpha -> premultiplied output for MapLibre blendFunc)
-		vec4 fillP = vec4(v_fill.rgb * v_fill.a, v_fill.a);
+		vec4 fillP = vec4(fill * v_fill.a, v_fill.a);
 		vec4 strokeP = vec4(v_stroke.rgb * v_stroke.a, v_stroke.a);
 		col = mix(fillP, strokeP, strokeMix);
 	} else if (u_filled > 0.5) {
-		col = vec4(v_fill.rgb * v_fill.a, v_fill.a);
+		col = vec4(fill * v_fill.a, v_fill.a);
 	} else if (u_stroked > 0.5) {
 		float innerEdge = max(0.0, v_radiusPx - halfStroke);
 		float ringMask = smoothstep(innerEdge - 0.75, innerEdge + 0.75, dist);
@@ -243,24 +266,6 @@ void main() {
 }
 `;
 
-function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
-	const compile = (type: number, src: string) => {
-		const s = gl.createShader(type)!;
-		gl.shaderSource(s, src);
-		gl.compileShader(s);
-		return s;
-	};
-	const vs = compile(gl.VERTEX_SHADER, vsSrc);
-	const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-	const prog = gl.createProgram()!;
-	gl.attachShader(prog, vs);
-	gl.attachShader(prog, fs);
-	gl.linkProgram(prog);
-	gl.deleteShader(vs);
-	gl.deleteShader(fs);
-	return prog;
-}
-
 /**
  * Single-context WebGL2 custom layer for MapLibre GL JS.
  * Eliminates the ~950 ms second-WebGL2-context creation and ~1,010 ms deck.gl shader link stall,
@@ -277,6 +282,11 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 
 	private circleProg: WebGLProgram | null = null;
 	private lineProg: WebGLProgram | null = null;
+	private slabs: SlabPass | null = null;
+	private waves: WavePass | null = null;
+	/** Set before the layer was attached to the map; loaded as soon as it is. */
+	private pendingSlabs: [Slab[], number, boolean] | null = null;
+
 	private circleLocs!: Record<string, WebGLUniformLocation | null>;
 	private lineLocs!: Record<string, WebGLUniformLocation | null>;
 
@@ -327,9 +337,41 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 		this.map?.triggerRepaint();
 	}
 
+	/** Give the layer its sinking plates. `animate` lets them grow downward once. */
+	setSlabs(slabs: Slab[], exaggeration: number, animate: boolean) {
+		if (!this.slabs) {
+			this.pendingSlabs = [slabs, exaggeration, animate];
+			return;
+		}
+		this.slabs.load(slabs, exaggeration, animate);
+		this.map?.triggerRepaint();
+	}
+
+	/** Send P and S waves out from a quake. */
+	startWaves(source: WaveSource) {
+		this.waves?.start(source);
+		this.map?.triggerRepaint();
+	}
+
+	stopWaves() {
+		this.waves?.stop();
+		this.map?.triggerRepaint();
+	}
+
+	/** Seen whole, the plates explain the map; up close they would only cover it. */
+	private slabFade(): number {
+		const zoom = this.map?.getZoom() ?? 0;
+		return 1 - 0.7 * Math.min(1, Math.max(0, (zoom - 5.6) / 1.6));
+	}
+
 	onAdd(map: MlMap, gl: WebGL2RenderingContext) {
 		this.map = map;
 		this.gl = gl;
+
+		this.slabs = new SlabPass(gl);
+		this.waves = new WavePass(gl);
+		if (this.pendingSlabs) this.slabs.load(...this.pendingSlabs);
+		this.pendingSlabs = null;
 
 		this.circleProg = compileProgram(gl, CIRCLE_VS, CIRCLE_FS);
 		this.lineProg = compileProgram(gl, LINE_VS, LINE_FS);
@@ -342,6 +384,7 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 			u_lineWidth: gl.getUniformLocation(this.circleProg, 'u_lineWidth'),
 			u_filled: gl.getUniformLocation(this.circleProg, 'u_filled'),
 			u_stroked: gl.getUniformLocation(this.circleProg, 'u_stroked'),
+			u_glow: gl.getUniformLocation(this.circleProg, 'u_glow'),
 			u_filterEnabled: gl.getUniformLocation(this.circleProg, 'u_filterEnabled'),
 			u_filterRange: gl.getUniformLocation(this.circleProg, 'u_filterRange'),
 			u_filterSoftRange: gl.getUniformLocation(this.circleProg, 'u_filterSoftRange')
@@ -616,6 +659,7 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 		gl.uniform1f(this.circleLocs.u_lineWidth, pass.lineWidthPx);
 		gl.uniform1f(this.circleLocs.u_filled, pass.filled ? 1 : 0);
 		gl.uniform1f(this.circleLocs.u_stroked, pass.stroked ? 1 : 0);
+		gl.uniform1f(this.circleLocs.u_glow, pass.glow ? 1 : 0);
 		gl.uniform1f(this.circleLocs.u_filterEnabled, pass.filterEnabled ? 1 : 0);
 		gl.uniform2f(this.circleLocs.u_filterRange, filterRange[0], filterRange[1]);
 		gl.uniform2f(this.circleLocs.u_filterSoftRange, softRange[0], softRange[1]);
@@ -658,6 +702,19 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 			);
 		}
 
+		// 1b. The sinking plates, behind the quakes they cause
+		const view = viewDirection(rawMat as ArrayLike<number>);
+		const tilted = scene.tiltAlpha > 0;
+		let animating =
+			this.slabs?.draw(
+				this.lastMatrix,
+				view,
+				scene.slabAlpha * scene.tiltAlpha * this.slabFade()
+			) ?? false;
+
+		for (const glow of scene.glows)
+			this.drawDynCircles(gl, glow, this.lastMatrix, cssW, cssH, filterRange, softRange);
+
 		// 2. Main quake buffers (sync only changed TypedArrays)
 		if (scene.geom.length > 0) {
 			this.syncMainBuffers(gl, scene);
@@ -686,6 +743,7 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 			gl.uniform1f(this.circleLocs.u_lineWidth, scene.dense ? 0 : 1);
 			gl.uniform1f(this.circleLocs.u_filled, 1);
 			gl.uniform1f(this.circleLocs.u_stroked, scene.dense ? 0 : 1);
+			gl.uniform1f(this.circleLocs.u_glow, 0);
 			gl.uniform1f(this.circleLocs.u_filterEnabled, 1);
 			gl.uniform2f(this.circleLocs.u_filterRange, filterRange[0], filterRange[1]);
 			gl.uniform2f(this.circleLocs.u_filterSoftRange, softRange[0], softRange[1]);
@@ -700,6 +758,14 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 		// 4. Playback arrival ripple rings
 		if (scene.arrivals) {
 			this.drawDynCircles(gl, scene.arrivals, this.lastMatrix, cssW, cssH, filterRange, softRange);
+		}
+
+		// 4b. Waves travelling out from the selected quake
+		if (this.waves?.elapsed != null) {
+			const rings = this.waves.draw(this.lastMatrix, view, tilted, scene.exaggeration);
+			for (const ring of rings)
+				this.drawDynLines(gl, ring, this.lastMatrix, cssW, cssH, filterRange, softRange);
+			animating = true;
 		}
 
 		// 5. Spotlight tether + rubber-band draw line
@@ -723,6 +789,9 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 		// Restore VAO + array buffer so MapLibre's internal state stays clean.
 		gl.bindVertexArray(null);
 		gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+		// Only keep drawing while something moves; a still map costs nothing.
+		if (animating) this.map?.triggerRepaint();
 	}
 
 	onRemove(_map: MlMap, gl: WebGL2RenderingContext) {
@@ -750,7 +819,24 @@ export class QuakeWebGLLayer implements CustomLayerInterface {
 		for (const v of vaos) if (v) gl.deleteVertexArray(v);
 		if (this.circleProg) gl.deleteProgram(this.circleProg);
 		if (this.lineProg) gl.deleteProgram(this.lineProg);
+		this.slabs?.dispose();
+		this.waves?.dispose();
+		this.slabs = this.waves = null;
 		this.map = null;
 		this.gl = null;
 	}
+}
+
+/** Which way the camera looks, in the map's own coordinates (one direction for the whole view). */
+function viewDirection(matrix: ArrayLike<number>): [number, number, number] {
+	const inv = invert4(matrix);
+	if (!inv) return [0, 0, -1];
+	const at = (z: number) => {
+		const w = inv[11] * z + inv[15];
+		return [0, 1, 2].map((r) => (inv[8 + r] * z + inv[12 + r]) / w);
+	};
+	const [near, far] = [at(-1), at(1)];
+	const d = far.map((v, i) => v - near[i]);
+	const len = Math.hypot(...d) || 1;
+	return [d[0] / len, d[1] / len, d[2] / len];
 }

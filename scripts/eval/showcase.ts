@@ -505,7 +505,7 @@ async function runInteractionBenchmarks(
 		jank: number;
 		rotated: boolean;
 	}>(`(async () => {
-		const btn = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('Orbit'));
+		const btn = Array.from(document.querySelectorAll('button')).find(b => /Orbit|Tour/.test(b.textContent || ''));
 		if (!btn) return { fps: 0, p50: 999, p95: 999, jank: 99, rotated: false };
 		const compass = () => document.querySelector('.maplibregl-ctrl-compass .maplibregl-ctrl-icon')?.getAttribute('style') || '';
 		const before = compass();
@@ -581,6 +581,9 @@ async function runInteractionBenchmarks(
 			const m = (document.querySelector('.summary')?.textContent || '').match(/([\\d,]+)\\s*·/);
 			return m ? Number(m[1].replace(/,/g, '')) : -1;
 		};
+		// The panel opens on News; the sliders live under Filters.
+		document.querySelector('input[name="panel-tab"][value="filters"]')?.click();
+		await new Promise(r => setTimeout(r, 80));
 		const before = getCount();
 		const magInput = document.querySelector('input[type="range"]');
 		if (!magInput) return false;

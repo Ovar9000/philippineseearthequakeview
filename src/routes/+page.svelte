@@ -7,12 +7,24 @@
 	import QuakeDetail from '#lib/ui/QuakeDetail.svelte';
 	import NotableSpotlight from '#lib/ui/NotableSpotlight.svelte';
 	import CrossSection from '#lib/ui/CrossSection.svelte';
+	import NewsPanel from '#lib/ui/NewsPanel.svelte';
+	import PlacePanel from '#lib/ui/PlacePanel.svelte';
+	import PlaceSearch from '#lib/ui/PlaceSearch.svelte';
+	import QuakeAlert from '#lib/ui/QuakeAlert.svelte';
+	import QuakeStory from '#lib/ui/QuakeStory.svelte';
+	import { replaceState } from '$app/navigation';
+	import type { NewsFeed } from '#lib/news/types.js';
+	import type { Place } from '#lib/places/places.js';
+	import { fetchQuake, gatherStory, type Story } from '#lib/quakes/event.js';
+	import { distanceKm } from '#lib/quakes/merge.js';
+	import { tourStops, type TourStop } from '#lib/quakes/tour.js';
 	import { formatRelative } from '#lib/quakes/format.js';
 	import {
 		depthBand,
 		DEPTH_MAX_KM,
 		MAG_CLASSES,
 		MAG_SLIDER,
+		prettyRegion,
 		type DepthBand
 	} from '#lib/quakes/region.js';
 	import {
@@ -31,6 +43,7 @@
 		type NotableFile
 	} from '#lib/quakes/notable.js';
 	import type { Quake, QuakeFeed, TimeWindow } from '#lib/quakes/types.js';
+	import type { Slab, SlabFile } from '#lib/geology/slabs.js';
 
 	/** Short windows refresh every minute; a year or the full history barely changes. */
 	const isLongWindow = (d: TimeWindow) => d === 'all' || d > 30;
@@ -46,13 +59,26 @@
 		1: 'last 24h',
 		7: 'last 7d',
 		30: 'last 30d',
-		365: 'past year',
-		all: 'since 1901'
+		365: 'past year'
+	};
+
+	/** The same periods in full words, for sentences. */
+	const WINDOW_WORDS: Record<string, string> = {
+		1: 'last 24 hours',
+		7: 'last 7 days',
+		30: 'last 30 days',
+		365: 'past year'
 	};
 
 	/** Start of the "All" window: the catalogue's first quake is from December 1901. */
 	const HISTORY_START = Date.UTC(1901, 0, 1);
 	const DAY_MS = 86_400_000;
+	/**
+	 * Where the loaded history really begins. A database that is only partly imported starts
+	 * later than 1901, and the page must not claim years it has no quakes for.
+	 */
+	let historyStart = $state(HISTORY_START);
+	const sinceStart = $derived(`since ${new Date(historyStart).getUTCFullYear()}`);
 
 	let days = $state<TimeWindow>(30);
 	/** Drone shot: the camera circles the islands until the user takes over. */
@@ -68,7 +94,7 @@
 	let desktopOpen = $state(true);
 	let mobileOpen = $state(false);
 	let isCompact = $state(false);
-	let panelTab = $state<'filters' | 'sections'>('filters');
+	let panelTab = $state<'news' | 'filters' | 'sections'>('news');
 
 	const controlsExpanded = $derived(isCompact ? mobileOpen : desktopOpen);
 
@@ -84,6 +110,8 @@
 		null
 	);
 	let holdSlow = $state(false);
+	/** The sinking plates under the islands (USGS Slab2). */
+	let slabs = $state.raw<Slab[]>([]);
 
 	let { data }: PageProps = $props();
 
@@ -115,13 +143,66 @@
 			})
 			.catch(() => {});
 
-		return () => mq.removeEventListener('change', sync);
+		fetch('/geology/slabs.json')
+			.then((r) => (r.ok ? (r.json() as Promise<SlabFile>) : null))
+			.then((file) => {
+				if (file) slabs = file.slabs;
+			})
+			.catch(() => {});
+
+		loadNews();
+		const newsTimer = setInterval(() => {
+			if (document.visibilityState === 'visible') loadNews();
+		}, NEWS_REFRESH_MS);
+
+		// The place list is 80 KB, so it comes after the map has had its turn.
+		import('#lib/places/places.js').then((m) => (places = m)).catch(() => {});
+
+		openSharedLink();
+
+		return () => {
+			mq.removeEventListener('change', sync);
+			clearInterval(newsTimer);
+		};
 	});
+
+	// --- news ---------------------------------------------------------------------
+	const NEWS_REFRESH_MS = 10 * 60_000;
+	let news = $state.raw<NewsFeed | null>(null);
+	let newsFailed = $state(false);
+
+	async function loadNews() {
+		try {
+			const res = await fetch('/api/news', { priority: 'low' } as RequestInit);
+			if (!res.ok) throw new Error(String(res.status));
+			news = (await res.json()) as NewsFeed;
+			newsFailed = false;
+		} catch {
+			newsFailed = true;
+		}
+	}
+
+	// --- places -------------------------------------------------------------------
+	let places = $state.raw<typeof import('#lib/places/places.js') | undefined>();
+	/** The place someone searched for. */
+	let place = $state.raw<Place | null>(null);
+
+	/** "18 km southwest of Glan, Sarangani"; the agency's broader name until that has loaded. */
+	const placeName = (q: { lat: number; lon: number; region?: string }) =>
+		places?.describeLocation(q) ?? (prettyRegion(q.region ?? '') || 'Philippine region');
+
+	function goToPlace(p: Place) {
+		stopTour();
+		closeQuake();
+		place = p;
+		if (isCompact) mobileOpen = false;
+		mapRef?.flyTo(p, p.radius > 60 ? 6 : 7.2, 1600);
+	}
 
 	// --- time ---------------------------------------------------------------------
 	/** The loaded window, from the window buttons. */
 	const domain = $derived<[number, number]>([
-		days === 'all' ? HISTORY_START : now - days * DAY_MS,
+		days === 'all' ? historyStart : now - days * DAY_MS,
 		now
 	]);
 	/** A range picked on the timeline; null means "the whole window" (and follows it live). */
@@ -173,9 +254,18 @@
 	const periodPhrase = $derived(
 		timeSelection
 			? `${rangeDate.format(timeRange[0])} – ${rangeDate.format(timeRange[1])}`
-			: WINDOW_PHRASE[String(days)]
+			: (WINDOW_PHRASE[String(days)] ?? sinceStart)
 	);
-	const selected = $derived(selectedId ? quakes.find((q) => q.id === selectedId) : undefined);
+	const periodWords = $derived(
+		timeSelection ? periodPhrase : (WINDOW_WORDS[String(days)] ?? sinceStart)
+	);
+	/** An open quake from outside the loaded period: from a shared link, the news or a place. */
+	let guest = $state.raw<Quake | null>(null);
+	const selected = $derived(
+		selectedId
+			? (quakes.find((q) => q.id === selectedId) ?? (guest?.id === selectedId ? guest : undefined))
+			: undefined
+	);
 	/** If the selected quake matches a notable event, show the full spotlight instead of plain detail. */
 	const selectedNotable = $derived(
 		selected && notable.length > 0 ? findNotableForQuake(selected, notable) : null
@@ -190,7 +280,7 @@
 	);
 	/** Quake object ringed on the map when a notable spotlight is active. */
 	const spotlightQuake = $derived.by<Quake | null>(() => {
-		if (!activeSpotlight) return null;
+		if (!activeSpotlight) return selected && selected === guest ? guest : null;
 		const matched = findQuakeForNotable(activeSpotlight.event, quakes);
 		if (matched) return matched;
 		const e = activeSpotlight.event;
@@ -318,6 +408,10 @@
 				);
 				flush();
 				progress = null;
+				if (!refresh && !signal.aborted && quakes.length > 0) {
+					const oldest = quakes.reduce((t, q) => Math.min(t, q.time), Infinity);
+					historyStart = Math.max(HISTORY_START, Date.UTC(new Date(oldest).getUTCFullYear(), 0, 1));
+				}
 			} else {
 				const feed = await getFeed(`/api/quakes?days=${d}`, signal);
 				quakes = fromColumns(feed.columns);
@@ -368,10 +462,162 @@
 		};
 	});
 
+	/** The quake whose details are open, however it was opened. */
+	const openQuake = $derived(
+		spotlight?.fromPlayback ? null : (selected ?? (activeSpotlight ? spotlightQuake : null))
+	);
+	const openKey = $derived(openQuake ? `${openQuake.time}:${openQuake.mag}` : null);
+	let story = $state.raw<Story | null>(null);
+	/** Counts the times waves were sent out for the open quake. */
+	let waveRun = $state(0);
+	/** On the tour the camera travels first; the waves leave as it arrives. */
+	const TOUR_WAVE_DELAY_MS = 1900;
+
+	function sendWaves() {
+		if (!openQuake) return;
+		mapRef?.startWaves(openQuake);
+		waveRun++;
+	}
+
+	// Opening a quake gathers its story and sends its waves out; closing it ends both.
+	$effect(() => {
+		if (openKey === null) return;
+		const { quake, usgsId, delay } = untrack(() => ({
+			quake: openQuake!,
+			usgsId: activeSpotlight?.event.usgsId ?? null,
+			delay: touring ? TOUR_WAVE_DELAY_MS : 0
+		}));
+		const stopGathering = gatherStory(quake, usgsId, (s) => (story = s));
+		const timer = setTimeout(sendWaves, delay);
+		return () => {
+			stopGathering();
+			clearTimeout(timer);
+			story = null;
+			waveRun = 0;
+			mapRef?.stopWaves();
+		};
+	});
+
+	/** Smaller quakes around the open one in the week after it, if the loaded period covers that. */
+	const followed = $derived.by(() => {
+		const q = openQuake;
+		if (!q || q.mag < 5 || q.time < domain[0]) return null;
+		const until = q.time + 7 * DAY_MS;
+		return quakes.filter(
+			(o) => o.time > q.time && o.time < until && o.mag < q.mag && distanceKm(o, q) <= 100
+		).length;
+	});
+
+	// --- shared links ---------------------------------------------------------------
+	const shareUrl = $derived(openQuake ? `/?quake=${encodeURIComponent(openQuake.id)}` : '/');
+	let routerReady = $state(false);
+
+	/** `?quake=…` opens that quake, whatever period it is from. */
+	async function openSharedLink() {
+		const id = new URLSearchParams(location.search).get('quake');
+		if (id) {
+			const quake = quakes.find((q) => q.id === id) ?? (await fetchQuake(id));
+			if (quake) pick(quake);
+		}
+		routerReady = true;
+	}
+
+	// Keep the address in step, so copying it from the address bar works too.
+	$effect(() => {
+		const url = shareUrl;
+		if (!routerReady || touring) return;
+		if (location.pathname + location.search !== url) replaceState(url, {});
+	});
+
+	// --- new arrivals ---------------------------------------------------------------
+	/** Quakes older than this are late paperwork, not news. */
+	const FRESH_MS = 60 * 60_000;
+	const latest = $derived(
+		quakes.reduce<Quake | undefined>((a, q) => (!a || q.time > a.time ? q : a), undefined)
+	);
+	let arrival = $state.raw<Quake | null>(null);
+	/** Origin time of the newest quake already shown; null until the first load. */
+	let lastSeen: number | null = null;
+
+	$effect(() => {
+		const q = latest;
+		if (!q) return;
+		if (lastSeen !== null && q.time > lastSeen && Date.now() - q.time < FRESH_MS) {
+			arrival = q;
+			untrack(() => {
+				if (!openQuake && !playing && q.mag >= 4) mapRef?.startWaves(q);
+			});
+		}
+		lastSeen = Math.max(lastSeen ?? 0, q.time);
+	});
+
+	// --- tour -----------------------------------------------------------------------
+	const TOUR_STOP_MS = 12_000;
+	let touring = $state(false);
+	let tour = $state.raw<TourStop[]>([]);
+	let tourIndex = $state(0);
+
+	function startTour() {
+		const covered = new Map<string, number>();
+		for (const a of news?.articles ?? [])
+			if (a.quakeId) covered.set(a.quakeId, (covered.get(a.quakeId) ?? 0) + 1);
+		const inTheNews = (news?.quakes ?? []).toSorted(
+			(a, b) => (covered.get(b.id) ?? 0) - (covered.get(a.id) ?? 0)
+		);
+		tour = tourStops(visible, inTheNews, notable, periodWords);
+		if (tour.length === 0) return;
+		place = null;
+		sectionId = null;
+		drawing = false;
+		timelineRef?.pause();
+		if (isCompact) mobileOpen = false;
+		tourIndex = 0;
+		touring = true;
+		orbiting = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+	}
+
+	function stopTour() {
+		touring = false;
+		orbiting = false;
+	}
+
+	$effect(() => {
+		if (!touring) return;
+		const stop = tour[tourIndex];
+		untrack(() => {
+			spotlight = null;
+			if (stop.quake) {
+				guest = stop.quake;
+				selectedId = stop.quake.id;
+			} else {
+				selectedId = null;
+				spotlight = { event: stop.event, fromPlayback: false, pinned: true };
+			}
+			const at = stop.quake ?? spotlightQuake;
+			if (at) mapRef?.flyTo(at, at.depth > 150 ? 5.6 : 6.4);
+		});
+		const timer = setTimeout(() => (tourIndex = (tourIndex + 1) % tour.length), TOUR_STOP_MS);
+		return () => clearTimeout(timer);
+	});
+
+	/** Any touch, scroll or key outside the tour's own buttons hands control back. */
+	function interruptTour(e: Event) {
+		if (touring && !(e.target as Element | null)?.closest?.('[data-tour]')) stopTour();
+	}
+
+	function closeQuake() {
+		spotlight = null;
+		selectedId = null;
+		guest = null;
+		holdSlow = false;
+	}
+
 	function pick(q: Quake | undefined) {
 		if (!q) return;
 		spotlight = null;
+		guest = q;
 		selectedId = q.id;
+		if (isCompact) mobileOpen = false;
 		mapRef?.focus(q);
 	}
 
@@ -379,6 +625,8 @@
 		spotlight = null;
 		holdSlow = false;
 		selectedId = id;
+		// A tap on empty map puts a searched place away too.
+		if (!id && !selected) place = null;
 		if (id && isCompact) mobileOpen = false;
 	}
 
@@ -418,9 +666,7 @@
 	}
 
 	function closeSpotlight() {
-		spotlight = null;
-		selectedId = null;
-		holdSlow = false;
+		closeQuake();
 		timelineRef?.resumeSpeed();
 	}
 
@@ -437,13 +683,29 @@
 	}
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window
+	{onkeydown}
+	onpointerdowncapture={interruptTour}
+	onkeydowncapture={interruptTour}
+	onwheelcapture={interruptTour}
+/>
+
+{#snippet storyOf(quake: Quake)}
+	<QuakeStory
+		{quake}
+		{story}
+		{slabs}
+		citiesAround={places?.citiesAround}
+		{waveRun}
+		onreplay={sendWaves}
+	/>
+{/snippet}
 
 <svelte:head>
 	<title>Philippine Earthquake Atlas</title>
 	<meta
 		name="description"
-		content="Earthquakes in the Philippines on a chart map, showing how deep underground each one struck from 1901 to today."
+		content="Philippine earthquakes from 1901 to today in 3D: how deep each one struck, how far it was felt, and what local and national news reported."
 	/>
 </svelte:head>
 
@@ -458,6 +720,10 @@
 		{inSection}
 		{drawing}
 		{showFaults}
+		{slabs}
+		{place}
+		shaking={story?.shaking ?? null}
+		newest={arrival}
 		time={{ origin: domain[0], range: timeRange }}
 		play={playhead !== null ? { t: playhead, trail } : null}
 		bind:orbiting
@@ -503,15 +769,16 @@
 				<button
 					type="button"
 					class="tool-btn"
-					aria-pressed={orbiting}
-					onclick={() => (orbiting = !orbiting)}
+					data-tour
+					aria-pressed={touring}
+					onclick={() => (touring ? stopTour() : startTour())}
 				>
 					<svg viewBox="0 0 20 20" aria-hidden="true">
 						<ellipse cx="10" cy="11" rx="7.5" ry="3.5" />
 						<path d="M15.5 6.2 L17.6 8.3 L14.8 9" />
 						<circle cx="10" cy="7" r="1.6" />
 					</svg>
-					<span>Orbit</span>
+					<span>Tour</span>
 				</button>
 
 				<button
@@ -524,19 +791,28 @@
 					<svg viewBox="0 0 20 20" aria-hidden="true">
 						<path d="M3 6h14M6 10h8M8 14h4" />
 					</svg>
-					<span>{controlsExpanded && !isCompact ? 'Hide' : 'Controls'}</span>
+					<span>{controlsExpanded && !isCompact ? 'Hide' : 'Explore'}</span>
 					{#if hasActiveFilters && !controlsExpanded}
 						<span class="active-dot" aria-hidden="true"></span>
 					{/if}
 				</button>
 			</div>
+
+			{#if latest}
+				<!-- Phones: what just happened, in one line. On wider screens the News tab says it. -->
+				<button type="button" class="latest" onclick={() => pick(latest)}>
+					<strong>Latest: M{latest.mag.toFixed(1)}</strong>
+					<span class="latest-place">{placeName(latest)}</span>
+					<span class="latest-time">{formatRelative(latest.time, now)}</span>
+				</button>
+			{/if}
 		</header>
 
 		{#if mobileOpen}
 			<button
 				type="button"
 				class="sheet-scrim"
-				aria-label="Close controls"
+				aria-label="Close panel"
 				onclick={() => (mobileOpen = false)}
 			></button>
 		{/if}
@@ -547,19 +823,21 @@
 			class="panel controls-sheet"
 			class:desktop-closed={!desktopOpen}
 			class:mobile-open={mobileOpen}
-			aria-label="Earthquake filters and cross-sections"
+			aria-label="News, filters and cross-sections"
 		>
 			<div class="sheet-head">
-				<h2>Controls</h2>
+				<h2>Explore</h2>
 				<button
 					type="button"
 					class="icon-close"
-					aria-label="Close controls"
+					aria-label="Close panel"
 					onclick={() => (mobileOpen = false)}
 				>
 					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
 				</button>
 			</div>
+
+			<PlaceSearch search={places?.searchPlaces} onfocus={stopTour} onpick={goToPlace} />
 
 			<fieldset class="segmented">
 				<legend>Time window</legend>
@@ -573,8 +851,12 @@
 			</fieldset>
 
 			<fieldset class="segmented tabs">
-				<legend class="visually-hidden">Control section</legend>
+				<legend class="visually-hidden">Panel section</legend>
 				<div class="options">
+					<label>
+						<input type="radio" name="panel-tab" value="news" bind:group={panelTab} />
+						News
+					</label>
 					<label>
 						<input type="radio" name="panel-tab" value="filters" bind:group={panelTab} />
 						Filters
@@ -586,7 +868,11 @@
 				</div>
 			</fieldset>
 
-			{#if panelTab === 'filters'}
+			{#if panelTab === 'news'}
+				<div class="tab-pane">
+					<NewsPanel feed={news} failed={newsFailed} {latest} {now} {placeName} onpick={pick} />
+				</div>
+			{:else if panelTab === 'filters'}
 				<div class="tab-pane">
 					<Filters {magCounts} {depthCounts} bind:magMin bind:depthRange />
 
@@ -594,8 +880,10 @@
 						<input type="checkbox" role="switch" bind:checked={showFaults} />
 						<span class="track" aria-hidden="true"></span>
 						<span>
-							Faults, trenches and volcanoes
-							<span class="switch-note">Plate boundaries and active volcanic arc</span>
+							Faults, volcanoes and sinking plates
+							<span class="switch-note">
+								The blue sheets are sea floor sliding under the islands
+							</span>
 						</span>
 					</label>
 				</div>
@@ -674,10 +962,31 @@
 						>
 							GEM
 						</a>
-						(CC BY-SA 4.0); coastline from
+						(CC BY-SA 4.0); sinking plates from
+						<a
+							href="https://www.sciencebase.gov/catalog/item/5aa1b00ee4b0b1c392e86467"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							Slab2
+						</a>; coastline from
 						<a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">
 							Natural Earth
-						</a>. Not an official warning service.
+						</a>; towns from
+						<a href="https://www.wikidata.org/" target="_blank" rel="noopener noreferrer">
+							Wikidata
+						</a>.
+					</p>
+					<p>
+						Headlines are matched to quakes automatically and link to the newsroom that wrote them,
+						so a few may be wrong. Early magnitudes in the news often differ from the revised ones
+						here.
+					</p>
+					<p>
+						Not an official warning service. For advisories, follow
+						<a href="https://www.phivolcs.dost.gov.ph/" target="_blank" rel="noopener noreferrer">
+							PHIVOLCS
+						</a>.
 					</p>
 					<p>
 						Made by
@@ -712,6 +1021,38 @@
 		/>
 	</div>
 
+	{#if touring}
+		<div class="panel tour" data-tour>
+			{#key tourIndex}
+				<span class="tour-progress" style:animation-duration="{TOUR_STOP_MS}ms" aria-hidden="true"
+				></span>
+			{/key}
+			<p role="status">
+				<span class="tour-count">{tourIndex + 1} of {tour.length}</span>
+				{tour[tourIndex].caption}
+			</p>
+			<button
+				type="button"
+				class="tool-btn"
+				onclick={() => (tourIndex = (tourIndex + 1) % tour.length)}
+			>
+				Next
+			</button>
+			<button type="button" class="tool-btn" onclick={stopTour}>Stop tour</button>
+		</div>
+	{/if}
+
+	<QuakeAlert
+		quake={arrival}
+		place={arrival ? placeName(arrival) : ''}
+		{now}
+		onview={() => {
+			pick(arrival ?? undefined);
+			arrival = null;
+		}}
+		onclose={() => (arrival = null)}
+	/>
+
 	{#if section}
 		<aside class="panel xsec" aria-label="Cross-section chart">
 			<CrossSection
@@ -722,7 +1063,7 @@
 				widenLabel={days === 'all'
 					? null
 					: days === 365
-						? 'Show all years (since 1901)'
+						? 'Show all years'
 						: 'Show 1 year for a fuller picture'}
 				onhover={(id) => (hoveredId = id)}
 				onselect={(id) => handleMapSelect(id)}
@@ -745,11 +1086,34 @@
 				onfocus={spotlightQuake ? () => mapRef?.focus(spotlightQuake) : undefined}
 				onhold={(h) => (holdSlow = h)}
 				onclose={closeSpotlight}
-			/>
+				{shareUrl}
+			>
+				{#if openQuake}{@render storyOf(openQuake)}{/if}
+			</NotableSpotlight>
 		</aside>
 	{:else if selected}
 		<aside class="panel detail" aria-label="Earthquake details">
-			<QuakeDetail quake={selected} onclose={() => (selectedId = null)} />
+			<QuakeDetail
+				quake={selected}
+				place={placeName(selected)}
+				{story}
+				{followed}
+				takeFocus={!touring}
+				{shareUrl}
+				onclose={closeQuake}
+			>
+				{@render storyOf(selected)}
+			</QuakeDetail>
+		</aside>
+	{:else if place}
+		<aside class="panel detail" aria-label="Earthquakes near {place.name}">
+			<PlacePanel
+				{place}
+				quakes={visible}
+				period={periodWords}
+				onpick={pick}
+				onclose={() => (place = null)}
+			/>
 		</aside>
 	{/if}
 </main>
@@ -901,6 +1265,52 @@
 		display: none;
 	}
 
+	.latest {
+		display: none;
+	}
+
+	/* The tour's caption sits just above the timeline, clear of the quake it describes. */
+	.tour {
+		z-index: 3;
+		inset-block-end: calc(var(--dock-h) + 2 * var(--edge));
+		inset-inline-start: 50%;
+		translate: -50% 0;
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.5rem 0.6rem 0.5rem 0.95rem;
+		overflow: hidden;
+		white-space: nowrap;
+	}
+	.tour p {
+		margin: 0;
+		margin-inline-end: 0.5rem;
+		font-size: 0.92rem;
+		font-weight: 600;
+		min-inline-size: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.tour-count {
+		margin-inline-end: 0.45rem;
+		font-size: 0.8rem;
+		font-weight: 400;
+		color: var(--ink-muted);
+	}
+	.tour-progress {
+		position: absolute;
+		inset: auto 0 0;
+		block-size: 2px;
+		background: var(--accent);
+		transform-origin: 0 50%;
+		animation: tour-progress linear both;
+	}
+	@keyframes tour-progress {
+		from {
+			transform: scaleX(0);
+		}
+	}
+
 	.draw-banner {
 		z-index: 3;
 		inset-block-start: max(var(--edge), env(safe-area-inset-top, 0px));
@@ -1007,8 +1417,54 @@
 			font-size: 0.77rem;
 		}
 
+		/* Bleeds to the card's edges, so the whole strip is one easy target. */
+		.latest {
+			grid-column: 1 / -1;
+			display: flex;
+			align-items: center;
+			gap: 0.4rem;
+			min-block-size: 2.2rem;
+			margin: 0 -0.65rem -0.5rem;
+			padding: 0.2rem 0.65rem;
+			border: 0;
+			border-block-start: 1px solid var(--line);
+			background: transparent;
+			color: var(--ink-secondary);
+			font: inherit;
+			font-size: 0.78rem;
+			text-align: start;
+			white-space: nowrap;
+			cursor: pointer;
+		}
+		.latest strong {
+			color: var(--ink);
+			font-weight: 600;
+		}
+		.latest-place {
+			min-inline-size: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.latest-time {
+			margin-inline-start: auto;
+			color: var(--ink-muted);
+		}
+		/* Above the card on phones, where the card itself covers the space over the timeline. */
+		.tour {
+			inset-block: calc(max(var(--edge), env(safe-area-inset-top, 0px)) + 6.4rem) auto;
+			inline-size: calc(100dvw - 2 * var(--edge));
+			white-space: normal;
+		}
+		.tour p {
+			margin-inline-end: auto;
+			font-size: 0.84rem;
+		}
+		.tour .tool-btn {
+			flex-shrink: 0;
+		}
+
 		.draw-banner {
-			inset-block-start: calc(max(var(--edge), env(safe-area-inset-top, 0px)) + 4.1rem);
+			inset-block-start: calc(max(var(--edge), env(safe-area-inset-top, 0px)) + 6.4rem);
 			inline-size: calc(100dvw - 2 * var(--edge));
 			justify-content: space-between;
 		}
